@@ -2,7 +2,7 @@
 
 An interactive, security-conscious architecture atlas of a local-first AI platform: five responsibility layers, bounded agency, explicit trust boundaries and the decisions that hold them together.
 
-**Live:** https://xxjackart.github.io/infra-map-public/
+**Live:** https://jackart.pl/atlas/
 
 **Version:** v7.0 · **Edition:** December 2026 · **Owner:** [xxjackart](https://github.com/xxjackart)
 

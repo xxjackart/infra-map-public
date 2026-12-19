@@ -29,7 +29,7 @@ CANVAS_W = 1320
 CANVAS_H = 744
 ALLOWED_EXTERNAL_PREFIXES = (
     "https://github.com/xxjackart/infra-map-public",
-    "https://xxjackart.github.io/infra-map-public/",
+    "https://jackart.pl/atlas/",
 )
 
 EXPECTED_NODES = [
@@ -258,8 +258,8 @@ def main() -> int:
         expect(metas.get("color-scheme") == "dark", "color-scheme meta mismatch")
         expect(metas.get("theme-color") == "#060d12", "theme-color meta mismatch")
         expect("Architecture Atlas" in metas.get("og:title", ""), "og:title missing Atlas")
-        expect(metas.get("og:url") == "https://xxjackart.github.io/infra-map-public/", "og:url mismatch")
-        expect(metas.get("og:image") == "https://xxjackart.github.io/infra-map-public/social-preview.png", "og:image mismatch")
+        expect(metas.get("og:url") == "https://jackart.pl/atlas/", "og:url mismatch")
+        expect(metas.get("og:image") == "https://jackart.pl/atlas/social-preview.png", "og:image mismatch")
         expect((metas.get("og:image:width"), metas.get("og:image:height")) == ("1200", "630"), "og:image dimensions mismatch")
         expect("Architecture Atlas cover" in metas.get("og:image:alt", ""), "og:image:alt missing")
         expect(metas.get("twitter:card") == "summary_large_image", "twitter card mismatch")
@@ -268,7 +268,7 @@ def main() -> int:
         title_el = [el for el in elements if el.tag == "title"]
         expect(title_el and "Architecture Atlas" in title_el[0].all_text(), "title missing Architecture Atlas")
         canonical = [el.attrs.get("href") for el in elements if el.tag == "link" and el.attrs.get("rel") == "canonical"]
-        expect(canonical == ["https://xxjackart.github.io/infra-map-public/"], "canonical link mismatch")
+        expect(canonical == ["https://jackart.pl/atlas/"], "canonical link mismatch")
         icon = [el.attrs.get("href") for el in elements if el.tag == "link" and el.attrs.get("rel") == "icon"]
         expect(icon and icon[0].startswith("data:image/svg+xml"), "favicon must be inline SVG data URI")
         expect(metas.get("name") is None, "guard: description meta must use name=description")
@@ -500,7 +500,7 @@ def main() -> int:
     checker.check("third-party icon provenance and monogram note", third_party_contract)
 
     def readme_contract() -> None:
-        expect("https://xxjackart.github.io/infra-map-public/" in raw_readme, "README live URL missing")
+        expect("https://jackart.pl/atlas/" in raw_readme, "README live URL missing")
         expect("Architecture Atlas" in raw_readme, "README title missing")
         expect("v7.0" in raw_readme, "README version missing")
         expect("19 capabilities" in raw_readme, "README capability count missing")
