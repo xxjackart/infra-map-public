@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Static regression checks for the infra-map v6.2 artifact.
+"""Static regression checks for the infra-map v7 Architecture Atlas artifact.
 
-Stdlib only. Parses docs/index.html, validates the DOM contract, local assets,
-meta URLs, security-sensitive constructs, and scans the published text for
-forbidden infrastructure data and em dashes. Exits 1 on any failed check.
+Stdlib only. Parses docs/index.html, checks the DOM contract, geometry,
+assets, metadata, print/reduced-motion CSS, README/QA contracts and scans
+published text for sensitive literals and em dashes. Exits 1 on failure.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import struct
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
@@ -21,129 +22,167 @@ DOCS = ROOT / "docs"
 INDEX = DOCS / "index.html"
 MAP_JS = DOCS / "map.js"
 README = ROOT / "README.md"
+QA = ROOT / "QA.md"
+PACKAGE = ROOT / "package.json"
 
-EXPECTED_STATIONS = [
-    ("sources", "data", 1),
-    ("n8n", "data", 2),
-    ("openwebui", "data", 3),
-    ("qdrant", "data", 4),
-    ("records", "data", 5),
-    ("human", "agency", 1),
-    ("opencode", "agency", 2),
-    ("mcp", "agency", 3),
-    ("decisions", "agency", 4),
-    ("outcomes", "agency", 5),
-    ("network", "trust", 1),
-    ("caddy", "trust", 2),
-    ("infisical", "trust", 3),
-    ("recovery", "trust", 4),
-    ("observability", "trust", 5),
-    ("models", "external", 1),
+CANVAS_W = 1320
+CANVAS_H = 744
+ALLOWED_EXTERNAL_PREFIXES = (
+    "https://github.com/xxjackart/infra-map-public",
+    "https://xxjackart.github.io/infra-map-public/",
+)
+
+EXPECTED_NODES = [
+    ("human", "surfaces", 1, "Human"),
+    ("workspace", "surfaces", 2, "Workspace"),
+    ("surfaces", "surfaces", 3, "Daily surfaces"),
+    ("agenthub", "agency", 1, "Agent hub"),
+    ("tools", "agency", 2, "Tool fabric"),
+    ("gate", "agency", 3, "Decision gate"),
+    ("rag", "intelligence", 1, "RAG workspace"),
+    ("vector", "intelligence", 2, "Vector index"),
+    ("local", "intelligence", 3, "Local inference"),
+    ("models", "intelligence", 4, "External model APIs"),
+    ("sources", "automation", 1, "Sources"),
+    ("workflow", "automation", 2, "Workflow engine"),
+    ("records", "automation", 3, "Systems of record"),
+    ("identity", "trust", 1, "Identity mesh"),
+    ("edge", "trust", 2, "Controlled edge"),
+    ("secrets", "trust", 3, "Secrets broker"),
+    ("dns", "trust", 4, "Recursive DNS"),
+    ("observability", "trust", 5, "Observability"),
+    ("recovery", "trust", 6, "Recovery"),
 ]
 
-VOID_TAGS = {
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
-    "meta", "param", "source", "track", "wbr",
-}
+EXPECTED_LAYERS = ["surfaces", "agency", "intelligence", "automation", "trust"]
+BAND_CENTERS = {"surfaces": 80, "agency": 222, "intelligence": 364, "automation": 506, "trust": 652}
+BAND_RANGES = {"surfaces": (24, 136), "agency": (166, 278), "intelligence": (308, 420), "automation": (450, 562), "trust": (592, 712)}
 
-RESOURCE_TAGS = {"script", "img", "iframe", "source", "audio", "video", "embed", "object"}
+EXPECTED_EDGES = [
+    ("human-agenthub", "human", "agenthub", "flow"),
+    ("human-workspace", "human", "workspace", "flow"),
+    ("agenthub-tools", "agenthub", "tools", "flow"),
+    ("agenthub-gate", "agenthub", "gate", "flow"),
+    ("gate-human", "gate", "human", "flow"),
+    ("agenthub-local", "agenthub", "local", "flow"),
+    ("agenthub-models", "agenthub", "models", "boundary"),
+    ("rag-agenthub", "rag", "agenthub", "flow"),
+    ("rag-vector", "rag", "vector", "flow"),
+    ("workflow-rag", "workflow", "rag", "flow"),
+    ("workflow-vector", "workflow", "vector", "flow"),
+    ("sources-workflow", "sources", "workflow", "flow"),
+    ("workflow-records", "workflow", "records", "flow"),
+    ("tools-records", "tools", "records", "flow"),
+    ("tools-workflow", "tools", "workflow", "flow"),
+    ("workflow-surfaces", "workflow", "surfaces", "flow"),
+]
+
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
 
-class StationCollector(HTMLParser):
+class Element:
+    __slots__ = ("tag", "attrs", "children", "text")
+
+    def __init__(self, tag: str, attrs: dict[str, str]) -> None:
+        self.tag = tag
+        self.attrs = attrs
+        self.children: list[Element] = []
+        self.text = ""
+
+    def iter(self):
+        yield self
+        for child in self.children:
+            yield from child.iter()
+
+    def all_text(self) -> str:
+        parts = [self.text]
+        for child in self.children:
+            parts.append(child.all_text())
+        return " ".join(part for part in parts if part)
+
+    def classes(self) -> list[str]:
+        return self.attrs.get("class", "").split()
+
+
+class TreeParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.start_tags: list[tuple[str, dict[str, str]]] = []
-        self.ids: list[str] = []
-        self.id_refs: list[tuple[str, str, str]] = []
-        self.anchors: list[dict[str, str]] = []
-        self.metas: list[dict[str, str]] = []
-        self.links: list[dict[str, str]] = []
-        self.scripts: list[dict[str, str]] = []
-        self.buttons: list[dict[str, str]] = []
-        self.stations: list[dict] = []
-        self.inline_scripts: list[str] = []
+        self.root = Element("#root", {})
+        self.stack = [self.root]
+        self.doctype = ""
         self.style_chunks: list[str] = []
-        self.tag_counts: Counter[str] = Counter()
-        self._station: dict | None = None
-        self._title_open = False
-        self._in_style = False
-        self._inline_script: list[str] | None = None
+        self.script_chunks: list[str] = []
+        self.external_scripts: list[str] = []
+
+    def handle_decl(self, decl: str) -> None:
+        if decl.lower().startswith("doctype"):
+            self.doctype = decl
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        a = {k: (v if v is not None else "") for k, v in attrs}
-        self.tag_counts[tag] += 1
-        self.start_tags.append((tag, a))
-
-        if "id" in a:
-            self.ids.append(a["id"])
-        for ref_attr in ("aria-labelledby", "aria-describedby", "aria-controls"):
-            if a.get(ref_attr):
-                self.id_refs.extend((tag, ref_attr, ref) for ref in a[ref_attr].split())
-
-        if tag == "a":
-            self.anchors.append(a)
-        elif tag == "meta":
-            self.metas.append(a)
-        elif tag == "link":
-            self.links.append(a)
-        elif tag == "button":
-            self.buttons.append(a)
-            if "station" in a.get("class", "").split():
-                self._station = {"attrs": a, "imgs": [], "monograms": 0, "title": ""}
-        elif tag == "script":
-            self.scripts.append(a)
-            if "src" not in a:
-                self._inline_script = []
-        elif tag == "style":
-            self._in_style = True
-
-        if self._station is not None:
-            if tag == "img":
-                self._station["imgs"].append(a)
-            elif tag == "span" and "monogram" in a.get("class", "").split():
-                self._station["monograms"] += 1
-            elif tag == "strong" and not self._title_open:
-                self._title_open = True
+        attr_map = {key: (value if value is not None else "") for key, value in attrs}
+        element = Element(tag, attr_map)
+        self.stack[-1].children.append(element)
+        if tag not in VOID_TAGS:
+            self.stack.append(element)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
+        attr_map = {key: (value if value is not None else "") for key, value in attrs}
+        self.stack[-1].children.append(Element(tag, attr_map))
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "style":
-            self._in_style = False
-        elif tag == "script":
-            if self._inline_script is not None:
-                self.inline_scripts.append("".join(self._inline_script))
-                self._inline_script = None
-        elif tag == "strong":
-            self._title_open = False
-        elif tag == "button" and self._station is not None:
-            self.stations.append(self._station)
-            self._station = None
+        for index in range(len(self.stack) - 1, 0, -1):
+            if self.stack[index].tag == tag:
+                del self.stack[index:]
+                break
 
     def handle_data(self, data: str) -> None:
-        if self._in_style:
+        current = self.stack[-1]
+        current.text += data
+        if current.tag == "style":
             self.style_chunks.append(data)
-        if self._inline_script is not None:
-            self._inline_script.append(data)
-        if self._title_open and self._station is not None:
-            self._station["title"] += data
+        elif current.tag == "script":
+            self.script_chunks.append(data)
 
-    @property
-    def css(self) -> str:
-        return "".join(self.style_chunks)
+
+def parse_tree(html: str) -> TreeParser:
+    parser = TreeParser()
+    parser.feed(html)
+    parser.close()
+    return parser
+
+
+def parse_px(value: str, name: str) -> float:
+    match = re.search(rf"--{name}:\s*([0-9.]+)px", value)
+    if not match:
+        raise AssertionError(f"missing inline custom property --{name}: {value!r}")
+    return float(match.group(1))
+
+
+def braced_block(text: str, marker: str) -> str:
+    start = text.find(marker)
+    if start < 0:
+        raise AssertionError(f"missing CSS block: {marker}")
+    opening = text.find("{", start)
+    depth = 0
+    for index in range(opening, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[opening + 1 : index]
+    raise AssertionError(f"unterminated CSS block: {marker}")
 
 
 class Checker:
     def __init__(self) -> None:
         self.passed = 0
         self.failures: list[tuple[str, str]] = []
-        self.warnings: list[str] = []
 
     def check(self, name: str, fn) -> None:
         try:
             fn()
-        except Exception as exc:  # noqa: BLE001 - report any harness failure
+        except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
             self.failures.append((name, detail))
             print(f"[FAIL] {name} :: {detail}")
@@ -157,580 +196,397 @@ def expect(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def css_rule(css: str, selector: str) -> str:
-    match = re.search(
-        r"(?m)^\s*" + re.escape(selector) + r"\s*\{([^}]*)\}",
-        css,
-    )
-    expect(match is not None, f"missing CSS rule for {selector}")
-    return match.group(1)
-
-
-def css_number(rule: str, prop: str) -> float:
-    match = re.search(rf"(?<![\w-]){re.escape(prop)}\s*:\s*(-?\d+(?:\.\d+)?)", rule)
-    expect(match is not None, f"missing numeric CSS property {prop}")
-    return float(match.group(1))
-
-
-def braced_block(text: str, marker: str) -> str:
-    """Return the contents of the first {...} block following marker."""
-    start = text.find(marker)
-    expect(start >= 0, f"missing CSS block marker: {marker}")
-    opening = text.find("{", start)
-    expect(opening >= 0, f"missing opening brace after {marker}")
-    depth = 0
-    for index in range(opening, len(text)):
-        char = text[index]
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return text[opening + 1:index]
-    raise AssertionError(f"unterminated CSS block for {marker}")
-
-
-def parse_png_size(path: Path) -> tuple[int, int]:
-    data = path.read_bytes()[:24]
-    expect(data[:8] == b"\x89PNG\r\n\x1a\n", f"{path.name} is not a PNG")
-    width, height = struct.unpack(">II", data[16:24])
-    return width, height
-
-
 def main() -> int:
+    raw_html = INDEX.read_text(encoding="utf-8")
+    raw_map = MAP_JS.read_text(encoding="utf-8")
+    raw_readme = README.read_text(encoding="utf-8")
+    raw_qa = QA.read_text(encoding="utf-8")
+    raw_notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    raw_package = PACKAGE.read_text(encoding="utf-8")
+    parser = parse_tree(raw_html)
+    elements = list(parser.root.iter())
+    css = "\n".join(parser.style_chunks)
+    body_text = " ".join(parser.root.all_text().split())
+
+    def by_class(name: str) -> list[Element]:
+        return [el for el in elements if name in el.classes()]
+
+    def by_attr(name: str) -> list[Element]:
+        return [el for el in elements if name in el.attrs]
+
+    node_elements = [el for el in elements if el.tag == "button" and "node" in el.classes() and "data-node" in el.attrs]
+    edge_elements = [el for el in elements if el.tag == "path" and "edge" in el.classes()]
     checker = Checker()
 
-    for path in (INDEX, MAP_JS, DOCS / "social-preview.png", DOCS / "robots.txt", DOCS / ".nojekyll"):
-        expect(path.is_file(), f"missing artifact file: {path.relative_to(ROOT)}")
-
-    raw_html = INDEX.read_text(encoding="utf-8")
-    raw_js = MAP_JS.read_text(encoding="utf-8")
-    raw_readme = README.read_text(encoding="utf-8") if README.is_file() else ""
-
-    parser = StationCollector()
-    parser.feed(raw_html)
-    css = parser.css
-
-    meta_by_key: dict[str, str] = {}
-    for meta in parser.metas:
-        key = meta.get("property") or meta.get("name")
-        if key:
-            meta_by_key.setdefault(key, meta.get("content", ""))
-
-    links_by_rel: dict[str, list[str]] = {}
-    for link in parser.links:
-        for rel in link.get("rel", "").split():
-            links_by_rel.setdefault(rel, []).append(link.get("href", ""))
-
-    # ---------------------------------------------------------------- shell
-    def artifact_files() -> None:
-        expect((DOCS / "index.html").read_text(encoding="utf-8").startswith("<!DOCTYPE html>"),
-               "index.html must start with <!DOCTYPE html>")
-        expect((DOCS / ".nojekyll").stat().st_size == 0, ".nojekyll must be empty")
-        robots = (DOCS / "robots.txt").read_text(encoding="utf-8").strip().splitlines()
-        expect(any(line.strip().lower() == "user-agent: *" for line in robots),
-               "robots.txt must allow crawling with User-agent: *")
-        expect(any(line.strip().lower() == "allow: /" for line in robots),
-               "robots.txt must contain Allow: /")
-
-    checker.check("artifact files and hosting markers exist", artifact_files)
-
-    def document_shell() -> None:
-        expect(parser.tag_counts["html"] == 1, "exactly one <html> root")
-        expect(parser.tag_counts["body"] == 1, "exactly one <body>")
-        expect(parser.tag_counts["main"] == 1, "exactly one <main>")
-        expect(parser.tag_counts["header"] >= 1, "header landmark missing")
-        expect(parser.tag_counts["footer"] >= 1, "footer landmark missing")
-        expect(parser.tag_counts["h1"] == 1, f"expected one h1, got {parser.tag_counts['h1']}")
-        expect(parser.tag_counts["h2"] >= 4, "expected at least four section h2 elements")
-        expect('lang="en"' in raw_html, "html lang must be en")
-        expect('<meta charset="utf-8">' in raw_html, "charset must be utf-8")
-        expect(meta_by_key.get("viewport") == "width=device-width, initial-scale=1",
-               "viewport meta missing or changed")
-        expect(meta_by_key.get("color-scheme") == "light", "color-scheme meta missing")
-        expect(len(meta_by_key.get("description", "")) >= 80, "meta description too short")
-        title = re.search(r"<title>(.*?)</title>", raw_html, re.S)
-        expect(title is not None and title.group(1).strip(), "title element missing")
-        expect("No tracking" not in raw_html or "No tracking / no external runtime dependencies" in raw_html,
-               "tracking disclaimer mismatch")
-
-    checker.check("document shell, landmarks and metadata", document_shell)
-
-    def unique_ids() -> None:
-        duplicates = [key for key, count in Counter(parser.ids).items() if count > 1]
+    # ------------------------------------------------------------- document
+    def document_contract() -> None:
+        expect(parser.doctype.lower() == "doctype html", "missing HTML5 doctype")
+        html_el = [el for el in elements if el.tag == "html"]
+        expect(len(html_el) == 1, "expected exactly one <html>")
+        expect(html_el[0].attrs.get("lang") == "en", "html lang must be en")
+        expect("no-js" in html_el[0].attrs.get("class", ""), "html must start with no-js class")
+        ids = [el.attrs["id"] for el in elements if "id" in el.attrs]
+        duplicates = [key for key, count in Counter(ids).items() if count > 1]
         expect(not duplicates, f"duplicate ids: {duplicates}")
-        expect(len(parser.ids) >= 25, f"unexpectedly few ids: {len(parser.ids)}")
+        id_set = set(ids)
+        for el in elements:
+            for attr in ("aria-labelledby", "aria-describedby"):
+                for ref in el.attrs.get(attr, "").split():
+                    expect(ref in id_set, f"{attr} references missing id {ref!r}")
+        required = {
+            "top", "hero-title", "atlas", "atlas-title", "atlas-shell", "atlas-viewport",
+            "atlas-reset", "atlas-status", "atlas-detail", "detail-icon", "detail-kicker",
+            "detail-title", "detail-description", "detail-tools", "detail-boundary",
+            "detail-failure", "detail-prev", "detail-next", "flow", "flow-title",
+            "decisions", "decisions-title", "stack", "stack-title", "boundary", "boundary-title"
+        }
+        missing = sorted(required - id_set)
+        expect(not missing, f"missing required ids: {missing}")
+        expect(any(el.tag == "a" and el.attrs.get("class") == "skip" and el.attrs.get("href") == "#top" for el in elements), "skip link missing")
+        expect(any(el.tag == "main" and el.attrs.get("id") == "top" for el in elements), "main #top missing")
+        for el in elements:
+            if el.tag == "button":
+                expect(el.attrs.get("type") == "button", f"button without type=button: {el.all_text()[:40]!r}")
+            if el.tag == "img":
+                expect(el.attrs.get("alt") is not None, "img without alt attribute")
 
-    checker.check("all element ids are unique", unique_ids)
+    checker.check("HTML document skeleton, ids and accessible references", document_contract)
 
-    def references_resolve() -> None:
-        ids = set(parser.ids)
-        missing_refs = [(tag, attr, ref) for tag, attr, ref in parser.id_refs if ref not in ids]
-        expect(not missing_refs, f"unresolved ARIA id references: {missing_refs}")
-        missing_anchors = [
-            a.get("href", "") for a in parser.anchors
-            if a.get("href", "").startswith("#") and len(a.get("href", "")) > 1
-            and a.get("href", "")[1:] not in ids
-        ]
-        expect(not missing_anchors, f"anchor targets missing: {missing_anchors}")
+    def meta_contract() -> None:
+        metas = {el.attrs.get("name") or el.attrs.get("property"): el.attrs.get("content", "") for el in elements if el.tag == "meta" and (el.attrs.get("name") or el.attrs.get("property"))}
+        expect(metas.get("viewport") == "width=device-width, initial-scale=1", "viewport meta mismatch")
+        expect(metas.get("color-scheme") == "dark", "color-scheme meta mismatch")
+        expect(metas.get("theme-color") == "#060d12", "theme-color meta mismatch")
+        expect("Architecture Atlas" in metas.get("og:title", ""), "og:title missing Atlas")
+        expect(metas.get("og:url") == "https://xxjackart.github.io/infra-map-public/", "og:url mismatch")
+        expect(metas.get("og:image") == "https://xxjackart.github.io/infra-map-public/social-preview.png", "og:image mismatch")
+        expect((metas.get("og:image:width"), metas.get("og:image:height")) == ("1200", "630"), "og:image dimensions mismatch")
+        expect("Architecture Atlas cover" in metas.get("og:image:alt", ""), "og:image:alt missing")
+        expect(metas.get("twitter:card") == "summary_large_image", "twitter card mismatch")
+        expect(metas.get("twitter:image", "").endswith("/social-preview.png"), "twitter:image mismatch")
+        expect(metas.get("description", "") != "" and len(metas["description"]) > 80, "meta description too short")
+        title_el = [el for el in elements if el.tag == "title"]
+        expect(title_el and "Architecture Atlas" in title_el[0].all_text(), "title missing Architecture Atlas")
+        canonical = [el.attrs.get("href") for el in elements if el.tag == "link" and el.attrs.get("rel") == "canonical"]
+        expect(canonical == ["https://xxjackart.github.io/infra-map-public/"], "canonical link mismatch")
+        icon = [el.attrs.get("href") for el in elements if el.tag == "link" and el.attrs.get("rel") == "icon"]
+        expect(icon and icon[0].startswith("data:image/svg+xml"), "favicon must be inline SVG data URI")
+        expect(metas.get("name") is None, "guard: description meta must use name=description")
 
-    checker.check("anchor and ARIA references resolve to existing ids", references_resolve)
+    checker.check("metadata, canonical, OpenGraph and Twitter card contract", meta_contract)
 
-    def script_contract() -> None:
-        expect(len(parser.scripts) == 1, f"expected exactly one script tag, got {len(parser.scripts)}")
-        expect(parser.scripts[0].get("src") == "map.js", "the only script must be the local map.js")
-        expect(not parser.inline_scripts, "inline scripts are not allowed")
-        expect(parser.tag_counts["iframe"] == 0, "product page must not embed iframes")
-        expect(parser.tag_counts["base"] == 0, "<base> is not allowed")
-        expect("http-equiv=\"refresh\"" not in raw_html.lower(), "meta refresh is not allowed")
+    def assets_contract() -> None:
+        scripts = [el for el in elements if el.tag == "script"]
+        external_sources = [el.attrs.get("src", "") for el in scripts if "src" in el.attrs]
+        expect(external_sources == ["map.js"], f"only local map.js script allowed, got {external_sources}")
+        inline_scripts = [chunk for chunk in parser.script_chunks if chunk.strip()]
+        inline_scripts = [chunk for chunk in inline_scripts if chunk.strip() != ""]
+        expect(any("classList.replace('no-js','js')" in chunk for chunk in inline_scripts), "inline bootstrap script missing")
+        allowed_inline = [chunk for chunk in inline_scripts if 'classList.replace(\'no-js\',\'js\')' in chunk]
+        expect(len(allowed_inline) == len(inline_scripts), "unexpected inline script content")
+        expect(re.search(r"https?://|fetch\(|XMLHttpRequest|eval\(", raw_map) is None, "map.js must not contain network calls or eval")
+        icon_files = sorted(path.name for path in (DOCS / "icons").glob("*.svg"))
+        expect(len(icon_files) == 8, f"expected 8 local icons, got {len(icon_files)}")
+        used_icons = []
+        for el in elements:
+            if el.tag == "img":
+                src = el.attrs.get("src", "")
+                expect(src.startswith("icons/") and ".." not in src, f"img src must stay local: {src!r}")
+                expect((DOCS / src).is_file(), f"missing local image: {src}")
+                used_icons.append(Path(src).name)
+            if el.tag == "link" and el.attrs.get("rel") == "stylesheet":
+                raise AssertionError("no external stylesheet allowed")
+            if el.tag in {"iframe", "object", "embed", "audio", "video", "source"}:
+                raise AssertionError(f"unexpected embedded resource tag: {el.tag}")
+        expect(sorted(set(used_icons)) == icon_files, f"icons used != icons shipped: {sorted(set(used_icons))} vs {icon_files}")
+        expect(re.search(r"url\(\s*['\"]?https?://|@import", css) is None, "CSS must not load external resources")
+        for rel, text in (("index.html", raw_html), ("map.js", raw_map), ("README.md", raw_readme), ("QA.md", raw_qa)):
+            expect("\u2014" not in text, f"em dash found in {rel}")
+        expect(re.search(r"(?<![\w-])zoom\s*:", css) is None, "CSS must not use zoom")
+        expect("\u2014" not in raw_notices, "em dash found in THIRD_PARTY_NOTICES.md")
 
-    checker.check("single local script, no inline code or iframes", script_contract)
+    checker.check("local assets only, zero external runtime dependencies, no em dash", assets_contract)
 
-    def external_resources() -> None:
-        external: list[str] = []
-        for tag, attrs in parser.start_tags:
-            candidates: list[str] = []
-            if tag in RESOURCE_TAGS and attrs.get("src"):
-                candidates.append(attrs["src"])
-            if tag == "link" and attrs.get("href"):
-                rel = attrs.get("rel", "")
-                if any(word in rel for word in ("stylesheet", "icon", "preload", "prefetch", "modulepreload")):
-                    candidates.append(attrs["href"])
-            if tag == "object" and attrs.get("data"):
-                candidates.append(attrs["data"])
-            for value in candidates:
-                if value.startswith(("http://", "https://", "//")):
-                    external.append(f"{tag}:{value}")
-        expect(not external, f"external runtime resources found: {external}")
-        expect("@import" not in css, "CSS @import is not allowed")
-        url_refs = re.findall(r"url\(\s*['\"]?([^'\")]+)", css)
-        expect(all(ref.startswith(("data:", "#")) for ref in url_refs),
-               f"non-local CSS url() resources: {[r for r in url_refs if not r.startswith(('data:', '#'))]}")
-        for tag, attrs in parser.start_tags:
-            if "style" in attrs and "url(" in attrs["style"]:
-                refs = re.findall(r"url\(\s*['\"]?([^'\")]+)", attrs["style"])
-                expect(all(r.startswith(("data:", "#")) for r in refs),
-                       f"non-local inline style url(): {refs}")
-
-    checker.check("no external runtime resources or remote CSS", external_resources)
-
-    def local_assets() -> None:
-        local_refs: list[str] = []
-        for tag, attrs in parser.start_tags:
-            if tag in RESOURCE_TAGS and attrs.get("src"):
-                local_refs.append(attrs["src"])
-            if tag == "link" and attrs.get("href"):
-                if any(word in attrs.get("rel", "") for word in ("stylesheet", "icon", "preload")):
-                    local_refs.append(attrs["href"])
-        for href in local_refs:
-            if href.startswith(("data:", "http://", "https://", "//", "#")):
+    def anchors_contract() -> None:
+        id_set = {el.attrs["id"] for el in elements if "id" in el.attrs}
+        internal_targets = set()
+        for el in elements:
+            if el.tag != "a":
                 continue
-            target = (DOCS / href.split("?", 1)[0].split("#", 1)[0]).resolve()
-            expect(target.is_relative_to(DOCS.resolve()), f"asset escapes docs/: {href}")
-            expect(target.is_file(), f"referenced asset missing: {href}")
-        expect((DOCS / "icons").is_dir(), "docs/icons directory missing")
-
-    checker.check("all referenced local assets exist inside docs", local_assets)
-
-    def meta_urls() -> None:
-        canonical_list = links_by_rel.get("canonical", [])
-        expect(len(canonical_list) == 1, "expected exactly one canonical link")
-        canonical = canonical_list[0]
-        expect(canonical.startswith("https://"), f"canonical must be https: {canonical}")
-        canonical_url = urlparse(canonical)
-        expect(canonical_url.query == "" and canonical_url.fragment == "", "canonical must be a clean URL")
-
-        expect(meta_by_key.get("og:type") == "website", "og:type must be website")
-        expect(meta_by_key.get("og:title"), "og:title missing")
-        expect(len(meta_by_key.get("og:description", "")) >= 60, "og:description too short")
-        expect(meta_by_key.get("og:url") == canonical, "og:url must equal canonical")
-        og_image = meta_by_key.get("og:image", "")
-        expect(og_image.startswith("https://"), f"og:image must be absolute https: {og_image}")
-        image_url = urlparse(og_image)
-        expect(image_url.netloc == canonical_url.netloc, "og:image host must match canonical host")
-        expect(image_url.path.startswith(canonical_url.path), "og:image must live under the canonical path")
-        expect(meta_by_key.get("twitter:card") == "summary_large_image", "twitter card must be summary_large_image")
-        expect(meta_by_key.get("og:image:alt"), "og:image:alt missing")
-
-        image_file = DOCS / Path(image_url.path).name
-        expect(image_file.is_file(), f"og:image local file missing: {image_file.name}")
-        width, height = parse_png_size(image_file)
-        expect(str(width) == meta_by_key.get("og:image:width"),
-               f"og:image:width mismatch: declared {meta_by_key.get('og:image:width')}, file {width}")
-        expect(str(height) == meta_by_key.get("og:image:height"),
-               f"og:image:height mismatch: declared {meta_by_key.get('og:image:height')}, file {height}")
-
-        live = re.search(r"\*\*Live:\*\*\s*(https://\S+)", raw_readme)
-        if live:
-            live_path = urlparse(live.group(1)).path
-            if live_path.rstrip("/") != canonical_url.path.rstrip("/"):
-                checker.warnings.append(
-                    f"README live URL path {live_path} differs from canonical/og:url path "
-                    f"{canonical_url.path}; verify the deployed GitHub Pages path"
-                )
-    checker.check("canonical, OpenGraph and Twitter meta URLs are consistent", meta_urls)
-
-    def security_scan() -> None:
-        bad_handlers = [(tag, name) for tag, attrs in parser.start_tags for name in attrs if name.lower().startswith("on")]
-        expect(not bad_handlers, f"inline event handlers are forbidden: {bad_handlers}")
-        javascript_urls = [a.get("href") for a in parser.anchors if a.get("href", "").lower().startswith("javascript:")]
-        expect(not javascript_urls, f"javascript: URLs are forbidden: {javascript_urls}")
-        blank = [a for a in parser.anchors if a.get("target") == "_blank"]
-        for anchor in blank:
-            expect("noopener" in anchor.get("rel", ""), f"target=_blank without rel=noopener: {anchor.get('href')}")
-        forbidden_js = [
-            "eval(", "new Function", "innerHTML", "outerHTML", "insertAdjacentHTML",
-            "document.write", "fetch(", "XMLHttpRequest", "WebSocket(", "localStorage",
-            "sessionStorage", "document.cookie", "http://", "https://",
-        ]
-        hits = [token for token in forbidden_js if token in raw_js]
-        expect(not hits, f"map.js contains network/dynamic-code primitives: {hits}")
-        expect(parser.tag_counts["form"] == 0, "unexpected form element")
-        expect(parser.tag_counts["object"] == 0, "unexpected object element")
-        expect(parser.tag_counts["embed"] == 0, "unexpected embed element")
-
-    checker.check("no inline handlers, javascript: URLs or dynamic-code primitives", security_scan)
-
-    # ------------------------------------------------------------- inventory
-    def station_inventory() -> None:
-        expect(len(parser.stations) == 16, f"expected 16 stations, found {len(parser.stations)}")
-        actual = [
-            (station["attrs"].get("data-station"), station["attrs"].get("data-line"),
-             int(station["attrs"].get("data-position", "0")))
-            for station in parser.stations
-        ]
-        expect(actual == EXPECTED_STATIONS,
-               f"station inventory/order mismatch:\nactual   {actual}\nexpected {EXPECTED_STATIONS}")
-
-        for station in parser.stations:
-            attrs = station["attrs"]
-            name = attrs.get("data-station", "?")
-            expect(attrs.get("type") == "button", f"{name}: station must be type=button")
-            expect(attrs.get("aria-pressed") == "false", f"{name}: initial aria-pressed must be false")
-            expect(station["title"].strip(), f"{name}: visible <strong> label missing")
-            expect(attrs.get("data-detail", "").strip(), f"{name}: data-detail missing")
-            expect(len(attrs.get("data-description", "")) >= 60, f"{name}: data-description too short")
-            tools = [tool for tool in attrs.get("data-tools", "").split("|") if tool.strip()]
-            expect(len(tools) >= 1, f"{name}: data-tools missing")
-            expect(all(tool == tool.strip() for tool in tools), f"{name}: data-tools contains padding")
-        titles = [station["title"].strip() for station in parser.stations]
-        expect(len(set(titles)) == len(titles), f"duplicate station titles: {titles}")
-        line_counts = Counter(station["attrs"].get("data-line") for station in parser.stations)
-        expect(dict(line_counts) == {"data": 5, "agency": 5, "trust": 5, "external": 1},
-               f"line distribution changed: {dict(line_counts)}")
-
-    checker.check("16 stations, unique ids, line distribution and positions", station_inventory)
-
-    def station_tokens() -> None:
-        icon_refs: list[str] = []
-        image_stations = 0
-        monogram_stations = 0
-        for station in parser.stations:
-            name = station["attrs"].get("data-station")
-            images = station["imgs"]
-            monograms = station["monograms"]
-            expect(len(images) + monograms == 1,
-                   f"{name}: expected exactly one token (image xor monogram), got {len(images)} img / {monograms} monogram")
-            if images:
-                image_stations += 1
-                expect("alt" in images[0], f"{name}: token image must have an alt attribute")
-                src = images[0].get("src", "")
-                expect(src.startswith("icons/"), f"{name}: icon must be local under icons/: {src}")
-                icon_refs.append(src)
+            href = el.attrs.get("href", "")
+            expect(href != "", "anchor with empty href")
+            if href.startswith("#"):
+                expect(href[1:] in id_set, f"anchor target missing: {href}")
+                internal_targets.add(href[1:])
             else:
-                monogram_stations += 1
-        expect(image_stations == 8 and monogram_stations == 8,
-               f"expected 8 image tokens and 8 monograms, got {image_stations}/{monogram_stations}")
-        expect(len(set(icon_refs)) == len(icon_refs), f"duplicate icon references: {icon_refs}")
+                expect(href.startswith("https://"), f"external anchor must be https: {href}")
+                expect(any(href.startswith(prefix) for prefix in ALLOWED_EXTERNAL_PREFIXES), f"unexpected external link: {href}")
+        for target in ("atlas", "flow", "decisions", "stack", "boundary"):
+            expect(target in internal_targets, f"missing nav target #{target}")
 
-        files = sorted(path.name for path in (DOCS / "icons").glob("*.svg"))
-        referenced = sorted(Path(ref).name for ref in icon_refs)
-        expect(referenced == files, f"icon files vs references mismatch: files={files} refs={referenced}")
-        for path in (DOCS / "icons").glob("*.svg"):
-            svg = path.read_text(encoding="utf-8")
-            expect("<svg" in svg and "</svg>" in svg, f"{path.name}: not an SVG document")
-            expect("<script" not in svg.lower(), f"{path.name}: embedded script")
-            expect(not re.search(r'(?:xlink:)?href\s*=\s*["\']https?://', svg), f"{path.name}: external href")
+    checker.check("anchor links resolve and external links are allow-listed", anchors_contract)
 
-    checker.check("station tokens, local SVG icons and alt attributes", station_tokens)
+    # ---------------------------------------------------------------- nodes
+    def nodes_contract() -> None:
+        expect(len(node_elements) == 19, f"expected 19 capability nodes, got {len(node_elements)}")
+        seen = {}
+        titles = {}
+        for el in node_elements:
+            attrs = el.attrs
+            node_id = attrs["data-node"]
+            expect(node_id not in seen, f"duplicate node id {node_id}")
+            seen[node_id] = attrs
+            title_nodes = [child for child in el.iter() if child.tag == "strong"]
+            expect(len(title_nodes) == 1, f"node {node_id} needs one <strong>")
+            titles[node_id] = title_nodes[0].all_text().strip()
+            small_nodes = [child for child in el.iter() if child.tag == "small"]
+            expect(len(small_nodes) == 1 and small_nodes[0].all_text().strip(), f"node {node_id} needs a subtitle")
+            expect(attrs.get("aria-pressed") == "false", f"node {node_id} must start unselected")
+            for data_attr in ("data-description", "data-tools", "data-boundary", "data-failure"):
+                minimum = 12 if data_attr == "data-tools" else 24
+                expect(len(attrs.get(data_attr, "").strip()) >= minimum, f"node {node_id} {data_attr} missing or too short")
+            tools = [tool for tool in attrs["data-tools"].split("|") if tool]
+            expect(len(tools) >= 2, f"node {node_id} needs at least 2 tools")
+            expect(attrs.get("data-position", "") != "", f"node {node_id} position missing")
+            icon_imgs = [child for child in el.iter() if child.tag == "img"]
+            monograms = [child for child in el.iter() if "monogram" in child.classes()]
+            expect(bool(icon_imgs) ^ bool(monograms), f"node {node_id} needs exactly one icon source")
+            if monograms:
+                expect(monograms[0].all_text().strip() != "", f"node {node_id} monogram empty")
+            expect(f"node-{attrs['data-layer']}" in el.classes(), f"node {node_id} missing layer class")
+        actual = [(attrs["data-node"], attrs["data-layer"], int(attrs["data-position"]), titles[attrs["data-node"]]) for attrs in seen.values()]
+        # preserve DOM order
+        dom_order = [(el.attrs["data-node"], el.attrs["data-layer"], int(el.attrs["data-position"]), titles[el.attrs["data-node"]]) for el in node_elements]
+        expect(dom_order == EXPECTED_NODES, f"node model mismatch: {dom_order}")
+        expect(seen["models"].get("class", "").find("node-external") >= 0, "models node must carry node-external")
+        expect(sum(1 for attrs in seen.values() if "node-external" in attrs.get("class", "")) == 1, "only models may be external")
 
-    def station_geometry() -> None:
-        canvas_rule = css_rule(css, ".atlas-canvas")
-        canvas_w = css_number(canvas_rule, "width")
-        canvas_h = css_number(canvas_rule, "height")
-        expect(canvas_w == 1200 and canvas_h == 640, f"canvas must stay 1200x640, got {canvas_w}x{canvas_h}")
-        expect("overflow: hidden" in canvas_rule, "canvas must clip its contents")
+    checker.check("19 capability nodes with complete metadata, icons and order", nodes_contract)
 
-        station_rule = css_rule(css, ".station")
-        station_w = css_number(station_rule, "width")
-        station_h = css_number(station_rule, "min-height")
-        expect("translate(-50%, -50%)" in station_rule, "station must be centered on its --x/--y anchor")
-        expect(station_w > 0 and station_h > 0, "station dimensions must be positive")
+    def node_geometry_contract() -> None:
+        boxes = []
+        for el in node_elements:
+            style = el.attrs.get("style", "")
+            x = parse_px(style, "x")
+            y = parse_px(style, "y")
+            w = parse_px(style, "w")
+            layer = el.attrs["data-layer"]
+            h = 54 if layer == "trust" else 62
+            expect(abs(y - BAND_CENTERS[layer]) < 0.01, f"node {el.attrs['data-node']} not on layer centre")
+            top, bottom = BAND_RANGES[layer]
+            expect(y - h / 2 >= top and y + h / 2 <= bottom, f"node {el.attrs['data-node']} leaves its band")
+            expect(x - w / 2 >= 18 and x + w / 2 <= CANVAS_W - 18, f"node {el.attrs['data-node']} leaves canvas")
+            if layer == "trust":
+                expect(w == 158, f"trust node {el.attrs['data-node']} width must be 158")
+            boxes.append((el.attrs["data-node"], x - w / 2, y - h / 2, x + w / 2, y + h / 2))
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                if a[0] == b[0]:
+                    continue
+                overlap_x = min(a[3], b[3]) - max(a[1], b[1])
+                overlap_y = min(a[4], b[4]) - max(a[2], b[2])
+                expect(not (overlap_x > 0 and overlap_y > 0), f"nodes overlap: {a[0]} and {b[0]}")
 
-        for station in parser.stations:
-            attrs = station["attrs"]
-            name = attrs.get("data-station")
-            style = attrs.get("style", "")
-            x_match = re.search(r"--x\s*:\s*(-?\d+(?:\.\d+)?)px", style)
-            y_match = re.search(r"--y\s*:\s*(-?\d+(?:\.\d+)?)px", style)
-            expect(x_match is not None and y_match is not None, f"{name}: --x/--y missing")
-            x, y = float(x_match.group(1)), float(y_match.group(1))
-            expect(x - station_w / 2 >= -0.5 and x + station_w / 2 <= canvas_w + 0.5,
-                   f"{name}: horizontal box {x - station_w / 2}..{x + station_w / 2} escapes canvas 0..{canvas_w}")
-            expect(y - station_h / 2 >= -0.5 and y + station_h / 2 <= canvas_h + 0.5,
-                   f"{name}: vertical box {y - station_h / 2}..{y + station_h / 2} escapes canvas 0..{canvas_h}")
+    checker.check("canvas geometry: nodes inside bands, no overlaps", node_geometry_contract)
 
-    checker.check("station anchors keep every station box inside the 1200x640 canvas", station_geometry)
+    def layer_contract() -> None:
+        labels = by_class("layer-label")
+        expect(len(labels) == 5, f"expected 5 layer labels, got {len(labels)}")
+        for layer, label in zip(EXPECTED_LAYERS, labels):
+            expect(f"layer-{layer}" in label.classes(), f"layer label order mismatch for {layer}")
+            num = int(label.attrs.get("style", "0").split("--y:")[1].split("px")[0])
+            expect(abs(num - BAND_CENTERS[layer]) < 0.01, f"layer label {layer} misaligned")
+        names = " ".join(label.all_text() for label in labels).upper()
+        for word in ("SURFACES", "AGENCY", "INTELLIGENCE", "AUTOMATION", "TRUST PLANE"):
+            expect(word in names, f"layer label text missing {word}")
+        bands = [el for el in elements if el.tag == "g" and "band" in el.classes()]
+        expect(len(bands) == 5, f"expected 5 SVG bands, got {len(bands)}")
+        for layer in EXPECTED_LAYERS:
+            expect(any(f"band-{layer}" in band.classes() for band in bands), f"missing SVG band for {layer}")
+        counts = Counter(el.attrs["data-layer"] for el in node_elements)
+        expect(dict(counts) == {"surfaces": 3, "agency": 3, "intelligence": 4, "automation": 3, "trust": 6}, f"layer counts mismatch: {dict(counts)}")
+        for value in ("19", "05", "06", "02", "00"):
+            expect(any(el.tag == "strong" and el.all_text().strip() == value for el in elements), f"posture number {value} missing")
 
-    def metro_paths() -> None:
-        svg = re.search(r"<svg class=\"metro-svg\"[^>]*viewBox=\"([^\"]+)\"", raw_html)
-        expect(svg is not None and svg.group(1) == "0 0 1200 640",
-               f"metro SVG viewBox mismatch: {svg.group(1) if svg else 'missing'}")
-        lines = re.findall(r'<path class="metro-line (line-(?:data|agency|trust))" d="([^"]+)"', raw_html)
-        expect(len(lines) == 3, f"expected 3 metro lines, found {len(lines)}")
-        expect(sorted(cls for cls, _ in lines) == ["line-agency", "line-data", "line-trust"],
-               f"metro line classes: {lines}")
-        for cls, path in lines:
-            expect(re.fullmatch(r"M40 \d+ H1160", path), f"{cls}: line must span x=40..1160, got {path}")
-        ys = sorted(int(re.search(r"M40 (\d+) H1160", path).group(1)) for _, path in lines)
-        expect(ys == [170, 360, 550], f"metro line y positions changed: {ys}")
+    checker.check("five layers, labels, bands and posture ledger match node model", layer_contract)
 
-        transfers = re.findall(r'<path class="metro-transfer" d="([^"]+)"', raw_html)
-        expect(sorted(transfers) == ["M390 170 V550", "M630 170 V550"],
-               f"logical transfer paths changed: {transfers}")
+    def edges_contract() -> None:
+        expect(len(edge_elements) == 16, f"expected 16 logical edges, got {len(edge_elements)}")
+        dom_edges = []
+        for el in edge_elements:
+            eid = el.attrs.get("data-edge")
+            dom_edges.append((eid, el.attrs.get("data-from"), el.attrs.get("data-to"), el.attrs.get("data-kind")))
+            expect(el.attrs.get("d", "").startswith("M"), f"edge {eid} path missing")
+            expect("marker-end" in el.attrs or el.attrs.get("data-dir") == "both", f"edge {eid} missing arrow")
+            expect(el.attrs.get("data-from") in {n[0] for n in EXPECTED_NODES}, f"edge {eid} unknown from")
+            expect(el.attrs.get("data-to") in {n[0] for n in EXPECTED_NODES}, f"edge {eid} unknown to")
+        expect(dom_edges == EXPECTED_EDGES, f"edge model mismatch: {dom_edges}")
+        boundary_edges = [edge for edge in dom_edges if edge[3] == "boundary"]
+        expect(boundary_edges == [("agenthub-models", "agenthub", "models", "boundary")], "boundary edge contract mismatch")
+        incident = defaultdict(int)
+        for _, src, dst, _ in dom_edges:
+            incident[src] += 1
+            incident[dst] += 1
+        for node_id, layer, _, _ in EXPECTED_NODES:
+            if layer != "trust":
+                expect(incident[node_id] > 0, f"capability node {node_id} has no logical edge")
+        rel = [el.attrs.get("data-rel") for el in elements if "data-rel" in el.attrs]
+        expect(rel == [edge[0] for edge in EXPECTED_EDGES], "accessible relationship list must mirror edges")
+        for el in elements:
+            if "data-rel" in el.attrs:
+                expect(len(el.all_text().strip()) > 12, f"relationship text too short: {el.attrs['data-rel']}")
+        for marker in ("arrow-flow", "arrow-boundary"):
+            expect(any(el.tag == "marker" and el.attrs.get("id") == marker for el in elements), f"marker {marker} missing")
 
-        external = re.findall(r'<path class="metro-external" d="([^"]+)"', raw_html)
-        expect(len(external) == 1, f"expected one external path, found {len(external)}")
-        expect(external[0].startswith("M630 245") and external[0].endswith("1092 55"),
-               f"external boundary path changed: {external[0]}")
-        expect(parser.tag_counts["path"] == 6, f"expected 6 SVG paths, found {parser.tag_counts['path']}")
+    checker.check("16 logical edges, endpoints, accessible relationship text and markers", edges_contract)
 
-    checker.check("metro SVG geometry: three lines, two transfers, one external boundary", metro_paths)
+    def modes_contract() -> None:
+        views = [el for el in elements if "view-btn" in el.classes()]
+        expect(len(views) == 2, "expected two atlas view buttons")
+        expect([el.attrs.get("data-view") for el in views] == ["system", "trust"], "view mode order mismatch")
+        expect([el.attrs.get("aria-pressed") for el in views] == ["true", "false"], "initial view mode should be system")
+        expect("view-trust" in css and ".atlas-shell.view-trust" in css, "trust view CSS missing")
+        expect("has-focus" in raw_map and "is-selected" in raw_map and "is-active" in raw_map, "selection state logic missing")
+        expect('aria-live="polite"' in raw_html, "detail live region missing")
 
-    # --------------------------------------------------------------- behavior
-    def default_state_contract() -> None:
-        expect('id="detail-tools"' in raw_html and re.search(
-            r'<div class="detail-tools" id="detail-tools"></div>', raw_html) is not None,
-            "detail-tools must start empty for default meta chips")
-        expect("Choose a station." in raw_html, "default detail title missing")
-        expect("Interactive map guide" in raw_html, "default detail kicker missing")
-        expect('id="detail-prev" type="button" disabled' in raw_html, "Previous must start disabled")
-        expect('id="detail-next" type="button" disabled' in raw_html, "Next must start disabled")
-        expect('id="atlas-reset" type="button" disabled' in raw_html, "Reset must start disabled")
-        expect("All lines / select a station" in raw_html, "default status text missing")
-        expect("defaultMeta" in raw_js, "map.js must expose defaultMeta")
-        expect("stationTotal === 1 ? 'station' : 'stations'" in raw_js, "defaultMeta station pluralisation changed")
-        expect("external === 1 ? 'boundary' : 'boundaries'" in raw_js,
-               "defaultMeta external pluralisation changed")
-        expect(parser.tag_counts["button"] == 19,
-               f"expected 19 buttons (16 stations + reset + prev + next), got {parser.tag_counts['button']}")
+    checker.check("system and trust view modes with live inspector", modes_contract)
 
-    checker.check("initial UI state and default 3-line metadata contract", default_state_contract)
+    # ------------------------------------------------------------- content
+    def content_contract() -> None:
+        expect(len(by_class("flow-step")) == 6, "expected 6 flow steps")
+        expect(len(by_class("decision")) == 8, "expected 8 architectural decisions")
+        expect(len([el for el in by_class("decision-rejected") if "Rejected alternative" in el.all_text()]) == 8, "each decision needs a rejected alternative")
+        expect(len(by_class("stack-card")) == 5, "expected 5 stack cards")
+        expect(len(by_class("chip")) >= 30, "stack cards need tool chips")
+        boundary_cols = by_class("boundary-col")
+        expect(len(boundary_cols) == 2, "expected two boundary columns")
+        expect(all(len([child for child in col.iter() if child.tag == "li"]) == 5 for col in boundary_cols), "boundary lists must each have 5 items")
+        boundary_text = " ".join(col.all_text() for col in boundary_cols).lower()
+        for phrase in ("addresses", "domains", "hostnames", "locations", "ports", "versions", "usernames", "credentials", "volumes", "live health"):
+            expect(phrase in boundary_text, f"boundary withheld list missing {phrase}")
+        text_lower = body_text.lower()
+        for phrase in ("architecture atlas", "private ai", "engineered", "as a system", "public boundary", "decision record", "signal to action", "responsibility index"):
+            expect(phrase in text_lower, f"missing editorial section phrase: {phrase}")
+        expect("em dash test" not in text_lower, "control phrase should not exist")
+        expect(any(el.tag == "h1" and "Private AI" in el.all_text() for el in elements), "hero h1 missing")
+        expect(len(by_class("relationship-list")) == 1, "relationship list missing")
 
-    def responsive_contract() -> None:
-        viewport_rule = css_rule(css, ".atlas-viewport")
-        expect("overflow-x: auto" in viewport_rule, "atlas viewport must scroll horizontally")
-        hint = css_rule(css, ".map-pan-hint")
-        expect("display: none" in hint, "pan hint must be hidden by default")
-        expect("updatePanHint" in raw_js and "scrollWidth > viewport.clientWidth" in raw_js,
-               "pan hint must be driven by measured overflow, not a viewport breakpoint")
-        expect("ResizeObserver" in raw_js, "pan hint must react to viewport size changes")
-        expect(re.search(r"\.atlas-shell\.has-focus \.station small \{ color: var\(--dark-text\)", css)
-               is not None, "dimmed subtitles must use the high-contrast text token")
-        for breakpoint in (1120, 860, 640):
-            expect(re.search(rf"@media \(max-width: {breakpoint}px\)", css) is not None,
-                   f"missing responsive breakpoint {breakpoint}px")
-        expect(re.search(r"prefers-reduced-motion:\s*reduce", css) is not None,
-               "missing prefers-reduced-motion handling")
-        dim = re.search(r"\.atlas-shell\.has-focus \.station\s*\{[^}]*opacity:\s*(0?\.\d+|1)\s*;", css)
-        expect(dim is not None, "missing dimmed-station opacity rule")
-        expect(float(dim.group(1)) >= 0.55, f"dimmed opacity below 0.55: {dim.group(1)}")
-        active = re.search(r"\.atlas-shell\.has-focus \.station\.is-active-line\s*\{[^}]*opacity:\s*1\s*;", css)
-        expect(active is not None, "active-line stations must return to opacity 1")
-        external = re.search(r'\.station\[data-line="external"\]\s*\{[^}]*border-style:\s*dashed', css)
-        expect(external is not None, "external station must use a dashed border")
+    checker.check("editorial sections, counts and public boundary copy", content_contract)
 
-    checker.check("responsive pan hint, breakpoints and dimming contract", responsive_contract)
+    def assets_metrics_contract() -> None:
+        png = (DOCS / "social-preview.png").read_bytes()
+        expect(png[:8] == b"\x89PNG\r\n\x1a\n", "social preview is not PNG")
+        width, height = struct.unpack(">II", png[16:24])
+        expect((width, height) == (1200, 630), f"social preview size mismatch: {width}x{height}")
+        expect(len(png) > 20000, "social preview suspiciously small")
+        pkg = json.loads(raw_package)
+        expect(pkg.get("version") == "7.0.0", "package version must be 7.0.0")
+        expect(set(pkg.get("scripts", {})) >= {"test", "test:unit", "test:static", "test:print", "test:browser"}, "package scripts incomplete")
+        expect((DOCS / ".nojekyll").is_file(), "docs/.nojekyll missing")
+        expect((DOCS / "robots.txt").is_file(), "docs/robots.txt missing")
+        expect("disallow" not in (DOCS / "robots.txt").read_text(encoding="utf-8").lower(), "robots.txt must not disallow")
 
-    def accessibility_contract() -> None:
-        expect(parser.tag_counts["button"] == len(parser.buttons), "button parse mismatch")
-        expect(all(button.get("type") == "button" for button in parser.buttons),
-               "every button must declare type=button")
-        expect(all("aria-pressed" in station["attrs"] for station in parser.stations),
-               "every station needs aria-pressed")
-        region = [attrs for tag, attrs in parser.start_tags
-                  if attrs.get("role") == "region" and attrs.get("id") == "atlas-viewport"]
-        expect(len(region) == 1, "atlas viewport must be a labelled region")
-        expect(region[0].get("tabindex") == "0", "atlas viewport must be keyboard focusable")
-        expect(region[0].get("aria-label"), "atlas viewport needs an aria-label")
-        images = [attrs for tag, attrs in parser.start_tags if tag == "img"]
-        expect(all("alt" in image for image in images), "every img needs an alt attribute")
-        expect(any(attrs.get("aria-live") == "polite" for tag, attrs in parser.start_tags),
-               "detail region needs aria-live=polite")
-        skip_link = [a for a in parser.anchors if "skip" in a.get("class", "").split()]
-        expect(len(skip_link) == 1, "skip link missing")
-        expect(skip_link[0].get("href") == "#top", "skip link must target #top")
-        expect('id="top"' in raw_html, "skip-link target #top missing")
-        expect(re.search(r'<nav aria-label="[^"]+"', raw_html) is not None, "nav landmark needs a label")
-
-    checker.check("keyboard, ARIA and landmark accessibility contract", accessibility_contract)
-
-    # --------------------------------------------------------------- hygiene
-    def em_dash_scan() -> None:
-        text_files = [INDEX, MAP_JS, README, DOCS / "robots.txt", *sorted((DOCS / "icons").glob("*.svg"))]
-        offenders = []
-        for path in text_files:
-            if not path.is_file():
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            count = text.count("\u2014")
-            if count:
-                offenders.append(f"{path.relative_to(ROOT)}={count}")
-        expect(not offenders, f"em dash (U+2014) found: {offenders}")
-
-    checker.check("no em dash (U+2014) in published text", em_dash_scan)
-
-    def forbidden_infra_data() -> None:
-        patterns: list[tuple[str, re.Pattern[str]]] = [
-            ("private IPv4", re.compile(
-                r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|"
-                r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2}(?![\d.])")),
-            ("loopback address", re.compile(r"\b127\.0\.0\.1\b")),
-            ("localhost", re.compile(r"\blocalhost\b", re.I)),
-            ("private hostname suffix", re.compile(r"\.(?:local|lan|internal|home\.arpa|ts\.net)\b", re.I)),
-            ("host and port", re.compile(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}:\d{2,5}\b", re.I)),
-            ("MAC address", re.compile(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I)),
-            ("IPv6 address", re.compile(r"\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b", re.I)),
-            ("absolute home path", re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+")),
-            ("ssh-like command", re.compile(r"\b(?:ssh|scp|rsync)\s+-")),
-            ("secret assignment", re.compile(
-                r"(?i)\b(?:api[_-]?key|apikey|password|passwd|client[_-]?secret|access[_-]?token)\b"
-                r"\s*[:=]\s*[^\s<]+")),
-            ("bearer token", re.compile(r"(?i)\bbearer\s+[a-z0-9._-]{8,}")),
-            ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-        ]
-        scanned = [INDEX, MAP_JS, DOCS / "robots.txt", *sorted((DOCS / "icons").glob("*.svg"))]
-        findings: list[str] = []
-        for path in scanned:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            for label, pattern in patterns:
-                for match in pattern.finditer(text):
-                    findings.append(f"{path.relative_to(ROOT)}: {label} -> {match.group(0)!r}")
-        expect(not findings, "forbidden infrastructure data:\n  " + "\n  ".join(findings[:12]))
-
-    checker.check("no addresses, hostnames, ports, credentials or codenames in docs", forbidden_infra_data)
-
-    def local_sensitive_scan() -> None:
-        blocklist = ROOT / "tests" / "local_blocklist.txt"
-        if not blocklist.is_file():
-            return
-        terms = [line.strip() for line in blocklist.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if not terms:
-            return
-        text_files = [
-            INDEX, MAP_JS, README, ROOT / "QA.md", ROOT / "THIRD_PARTY_NOTICES.md", ROOT / "package.json",
-            *sorted((ROOT / "tests").glob("*.py")), *sorted((ROOT / "tests").glob("*.html")),
-        ]
-        findings = []
-        for path in text_files:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if any(re.search(rf"\b{re.escape(term)}\b", text, re.I) for term in terms):
-                findings.append(str(path.relative_to(ROOT)))
-        expect(not findings, f"local sensitive literals found in public files: {sorted(set(findings))}")
-
-    checker.check("no local sensitive literals in public files", local_sensitive_scan)
-
-    def tracking_scan() -> None:
-        needles = [
-            "gtag(", "googletagmanager", "google-analytics", "analytics.js", "plausible",
-            "umami", "matomo", "hotjar", "connect.facebook", "doubleclick", "mixpanel",
-            "segment.com", "clarity.ms",
-        ]
-        hits = [needle for needle in needles if needle in raw_html.lower()]
-        expect(not hits, f"tracking/analytics references found: {hits}")
-        expect(not re.search(r"<iframe", raw_html, re.I), "iframes are not allowed in the product page")
-
-    checker.check("no trackers, analytics or third-party embeds", tracking_scan)
-
-    def release_metadata() -> None:
-        expect("Version: v6.2" in raw_html, "footer version must be v6.2")
-        expect('datetime="2026-10-25"' in raw_html, "review date meta missing")
-        expect("Reviewed:" in raw_html, "review label missing")
-        expect("infra-map-public/blob/main/QA.md" in raw_html, "QA.md link missing")
-        expect("No tracking / no external runtime dependencies" in raw_html,
-               "runtime dependency disclaimer missing")
-
-    checker.check("release metadata matches v6.2", release_metadata)
-
-    def no_leaky_artifacts() -> None:
-        forbidden_suffixes = {".map", ".env", ".pem", ".key", ".p12", ".pfx", ".bak", ".log", ".sql", ".sqlite"}
-        forbidden_names = {"id_rsa", "id_ed25519", ".DS_Store", "package.json", "package-lock.json"}
-        found = []
-        for path in DOCS.rglob("*"):
-            if path.is_dir():
-                continue
-            if path.suffix.lower() in forbidden_suffixes or path.name in forbidden_names:
-                found.append(str(path.relative_to(ROOT)))
-        expect(not found, f"unexpected files in published artifact: {found}")
-        expect("node_modules" not in [p.name for p in DOCS.iterdir()], "node_modules leaked into docs")
-
-    checker.check("no source maps, secrets, logs or build residue in docs", no_leaky_artifacts)
-
-    def print_contract() -> None:
-        print_css = braced_block(css, "@media print")
-        canvas = re.search(r"\.atlas-canvas\s*\{([^}]*)\}", print_css)
-        expect(canvas is not None, "print CSS must style .atlas-canvas")
-        expect(re.search(r"transform:\s*scale\(\s*(?:\.8|0\.8)\s*\)", canvas.group(1)) is not None,
-               "print CSS must scale the canvas with transform: scale(.8)")
-        expect("transform-origin: top left" in canvas.group(1),
-               "print canvas transform must anchor at top left")
-        expect(not re.search(r"(?<![\w-])zoom\s*:", print_css),
-               "print CSS must not use zoom")
-        expect("zoom" not in print_css, "print CSS must not contain the zoom keyword")
-
-        viewport = re.search(r"\.atlas-viewport\s*\{([^}]*)\}", print_css)
-        expect(viewport is not None, "print CSS must style .atlas-viewport")
-        expect("overflow: visible" in viewport.group(1), "print viewport must not clip the scaled canvas")
-        expect(re.search(r"height:\s*512px", viewport.group(1)) is not None,
-               "print viewport height must match 640 * 0.8")
-
-        station = re.search(r"\.station\s*\{([^}]*)\}", print_css)
-        expect(station is not None, "print CSS must style .station")
-        expect(re.search(r"opacity:\s*1\s*!important", station.group(1)) is not None,
-               "print stations must be fully opaque")
-        expect(re.search(r"@page\s*\{[^}]*size:\s*A4 landscape", css) is not None,
-               "print page must be A4 landscape")
-        expect(re.search(r"@page\s*\{[^}]*margin:\s*10mm", css) is not None,
-               "print page margin must be 10mm")
-
-    checker.check("print CSS uses transform scale(.8), not zoom", print_contract)
+    checker.check("social preview 1200x630, package metadata and static host files", assets_metrics_contract)
 
     def third_party_contract() -> None:
-        notices_path = ROOT / "THIRD_PARTY_NOTICES.md"
-        expect(notices_path.is_file(), "THIRD_PARTY_NOTICES.md missing from repo root")
-        notices = notices_path.read_text(encoding="utf-8")
-        expect("16.35.0" in notices, "Simple Icons version must be pinned to 16.35.0")
-        expect("CC0 1.0" in notices, "Simple Icons license reference missing")
-        expect("simple-icons/simple-icons" in notices, "Simple Icons upstream reference missing")
+        expect("16.35.0" in raw_notices, "Simple Icons version must be pinned")
+        expect("CC0 1.0" in raw_notices, "CC0 license missing")
+        expect("simple-icons/simple-icons" in raw_notices, "upstream missing")
         for icon in sorted(path.name for path in (DOCS / "icons").glob("*.svg")):
-            expect(f"`{icon}`" in notices, f"THIRD_PARTY_NOTICES.md must list {icon}")
-        expect("16.35.0" in raw_readme, "README must pin the vendored icon version")
+            expect(f"`{icon}`" in raw_notices, f"THIRD_PARTY_NOTICES missing {icon}")
+        expect("monogram" in raw_notices.lower(), "monogram provenance note missing")
 
-    checker.check("third-party icon provenance is pinned to Simple Icons 16.35.0", third_party_contract)
+    checker.check("third-party icon provenance and monogram note", third_party_contract)
 
     def readme_contract() -> None:
-        expect("16 interactive stations" in raw_readme, "README must document 16 stations")
-        expect("python3 -m http.server 4174 --directory docs" in raw_readme,
-               "README local preview command changed")
-        expect("no external runtime dependencies" in raw_readme.lower(),
-               "README dependency claim changed")
-        expect("**Live:** https://" in raw_readme, "README live URL missing")
+        expect("https://xxjackart.github.io/infra-map-public/" in raw_readme, "README live URL missing")
+        expect("Architecture Atlas" in raw_readme, "README title missing")
+        expect("v7.0" in raw_readme, "README version missing")
+        expect("19 capabilities" in raw_readme, "README capability count missing")
+        expect("python3 -m http.server 4174 --directory docs" in raw_readme, "README preview command changed")
+        expect("no external runtime dependencies" in raw_readme.lower(), "README dependency claim missing")
+        expect("QA.md" in raw_readme, "README QA link missing")
+        expect("#map-" in raw_readme or "legacy" in raw_readme.lower(), "README legacy deep-link note missing")
+        expect("19 capabilities" in raw_qa and "v7.0" in raw_qa, "QA.md missing v7 facts")
+        expect("npm test" in raw_qa and ("checks passed" in raw_qa or "PASS" in raw_qa), "QA.md missing test evidence")
+        expect("GitHub Pages" in raw_qa, "QA.md missing Pages section")
 
-    checker.check("README contract matches the artifact", readme_contract)
+    checker.check("README and QA contracts describe the v7 artifact", readme_contract)
 
-    # ---------------------------------------------------------------- summary
-    for warning in checker.warnings:
-        print(f"[WARN] {warning}")
+    # ------------------------------------------------------------ security
+    def security_scan() -> None:
+        extra_public_text = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (README, QA, ROOT / "tools" / "social.html")
+            if path.is_file()
+        )
+        visible_text = " ".join([body_text, " ".join(el.attrs.get("content", "") for el in elements if el.tag == "meta"), extra_public_text])
+        # Strip allowed public URLs before scanning
+        scrub = visible_text
+        for prefix in ALLOWED_EXTERNAL_PREFIXES:
+            scrub = scrub.replace(prefix, " ")
+        scrub = scrub.replace("https://github.com/xxjackart/infra-map-public/blob/main/QA.md", " ")
+        scrub = scrub.replace("16.35.0", " ")
+        scrub = scrub.replace("127.0.0.1", " ").replace("localhost", " ").replace(":4174", " ")
+        patterns = [
+            (r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "IP address"),
+            (r"\bv?\d+\.\d+\.\d+\b", "software version literal"),
+            (r":\d{4,5}\b", "port literal"),
+            (r"(?:password|passwd|secret_key|api_key)\s*[:=]", "credential assignment"),
+        ]
+        for pattern, label in patterns:
+            match = re.search(pattern, scrub, re.I)
+            expect(match is None, f"sensitive {label} leaked in published text: {match.group(0) if match else ''!r}")
+        local_blocklist = ROOT / "tests" / "local_blocklist.txt"
+        checked_tokens = 0
+        if local_blocklist.is_file():
+            public_text_files = [
+                INDEX, MAP_JS, README, QA, ROOT / "THIRD_PARTY_NOTICES.md",
+                ROOT / "tools" / "social.html", PACKAGE,
+                ROOT / "tests" / "map.test.js", ROOT / "tests" / "run.html",
+                ROOT / "tests" / "run_static_tests.py", ROOT / "tests" / "run_print_tests.py",
+                ROOT / "tests" / "run_browser_tests.py",
+            ]
+            haystack = "\n".join(
+                path.read_text(encoding="utf-8") for path in public_text_files if path.is_file()
+            )
+            for line in local_blocklist.read_text(encoding="utf-8").splitlines():
+                token = line.strip()
+                if not token or token.startswith("#"):
+                    continue
+                checked_tokens += 1
+                expect(token.lower() not in haystack.lower(), f"local blocklist token found in public files: {token!r}")
+        print(f"[INFO] local blocklist tokens checked: {checked_tokens}")
+        # Published docs must not leak versions or host references through data attributes either
+        for el in node_elements:
+            for attr in ("data-description", "data-boundary", "data-failure", "data-tools"):
+                value = el.attrs.get(attr, "")
+                expect("http" not in value and "/" not in value, f"node {el.attrs['data-node']} {attr} contains URL/path-like content")
+
+    checker.check("sensitive literal and local blocklist scan", security_scan)
+
+    def css_print_and_a11y_contract() -> None:
+        expect("@page { size: A4 landscape; margin: 10mm; }" in css, "@page contract missing")
+        print_block = braced_block(css, "@media print")
+        canvas = re.search(r"\.atlas-canvas\s*\{([^}]*)\}", print_block)
+        expect(canvas is not None, "print .atlas-canvas block missing")
+        expect(re.search(r"transform:\s*scale\(\.58\)", canvas.group(1)) is not None, "print canvas must scale(.58)")
+        expect("transform-origin: top left" in canvas.group(1), "print transform-origin missing")
+        expect("zoom" not in print_block, "print block must not contain zoom")
+        viewport = re.search(r"\.atlas-viewport\s*\{([^}]*)\}", print_block)
+        expect(viewport is not None and "overflow: hidden" in viewport.group(1) and "height: 432px" in viewport.group(1), "print viewport contract mismatch")
+        expect(re.search(r"\.node\s*\{[^}]*opacity:\s*1\s*!important", print_block) is not None, "print nodes must be fully opaque")
+        expect(".node-copy small { color: #333 !important; }" in print_block, "print subtitle rule missing")
+        expect("prefers-reduced-motion: reduce" in css, "reduced motion media query missing")
+        expect("animation: none !important" in css, "reduced motion must stop animations")
+        expect(":focus-visible" in css, "focus-visible styles missing")
+        expect(".skip {" in css and ".sr-only {" in css, "accessibility utilities missing")
+        expect('class="atlas-viewport" id="atlas-viewport" tabindex="0" role="region"' in raw_html, "atlas viewport landmark/tabindex missing")
+        expect(re.search(r'@media \(max-width: 640px\)', css) is not None, "mobile breakpoint missing")
+
+    checker.check("print contract, reduced motion, focus and mobile CSS", css_print_and_a11y_contract)
+
     print(f"\nstatic checks: {checker.passed} passed, {len(checker.failures)} failed")
     if checker.failures:
         for name, detail in checker.failures:

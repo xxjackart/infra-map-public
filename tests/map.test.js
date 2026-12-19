@@ -4,243 +4,283 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-const map = require(path.join(__dirname, '..', 'docs', 'map.js'));
+const atlas = require(path.join(__dirname, '..', 'docs', 'map.js'));
 
-/**
- * Minimal stand-in for a station button: docs/map.js only reads dataset and
- * the <strong> label, so no DOM implementation is required.
- */
-function stationElement(overrides = {}) {
+function nodeElement(overrides = {}) {
   const data = {
-    station: 'n8n',
-    line: 'data',
+    node: 'workflow',
+    layer: 'automation',
     position: '2',
-    detail: 'Workflows and ETL',
     description: 'Workflows ingest and route content.',
     tools: 'n8n|ETL|Routing',
+    boundary: 'Bounded by policy.',
+    failure: 'Runs are retryable.',
     ...overrides
   };
+  const text = {
+    strong: overrides.title ?? 'Workflow engine',
+    small: overrides.subtitle ?? 'ingest · route · enrich'
+  };
+  delete data.title;
+  delete data.subtitle;
   return {
     dataset: data,
+    classList: {
+      contains(name) {
+        return name === 'node-external' && Boolean(overrides.external);
+      }
+    },
     querySelector(selector) {
-      assert.equal(selector, 'strong', 'createStationModel should read the <strong> label');
-      return { textContent: overrides.title ?? 'n8n' };
+      if (selector === 'strong') return { textContent: text.strong };
+      if (selector === 'small') return { textContent: text.small };
+      return null;
     }
   };
 }
 
-const ORDER_16 = [
-  'sources', 'n8n', 'openwebui', 'qdrant', 'records',
-  'human', 'opencode', 'mcp', 'decisions', 'outcomes',
-  'network', 'caddy', 'infisical', 'recovery', 'observability', 'models'
+function edgeElement(overrides = {}) {
+  return {
+    dataset: {
+      edge: 'agenthub-tools',
+      from: 'agenthub',
+      to: 'tools',
+      kind: 'flow',
+      ...overrides
+    }
+  };
+}
+
+const ORDER_19 = [
+  'human', 'workspace', 'surfaces',
+  'agenthub', 'tools', 'gate',
+  'rag', 'vector', 'local', 'models',
+  'sources', 'workflow', 'records',
+  'identity', 'edge', 'secrets', 'dns', 'observability', 'recovery'
 ];
 
-function stationsFor(order, lineFor) {
-  return Object.fromEntries(order.map((id, index) => [id, {
-    line: lineFor(id, index),
-    position: index
+const LAYER_BY_NODE = {
+  human: 'surfaces', workspace: 'surfaces', surfaces: 'surfaces',
+  agenthub: 'agency', tools: 'agency', gate: 'agency',
+  rag: 'intelligence', vector: 'intelligence', local: 'intelligence', models: 'intelligence',
+  sources: 'automation', workflow: 'automation', records: 'automation',
+  identity: 'trust', edge: 'trust', secrets: 'trust', dns: 'trust', observability: 'trust', recovery: 'trust'
+};
+
+function fullModel() {
+  return Object.fromEntries(ORDER_19.map((node, index) => [node, {
+    node,
+    layer: LAYER_BY_NODE[node],
+    position: index + 1
   }]));
 }
 
 test('UMD module exposes exactly the documented API', () => {
-  assert.deepEqual(Object.keys(map).sort(), [
-    'LINE_COLORS',
-    'LINE_NAMES',
+  assert.deepEqual(Object.keys(atlas).sort(), [
+    'LAYER_COLORS',
+    'LAYER_NAMES',
+    'LAYER_ORDER',
+    'LEGACY_ALIASES',
     'adjacentId',
+    'countByLayer',
+    'createEdgeModel',
+    'createNodeModel',
     'createOrder',
-    'createStationModel',
     'defaultMeta',
-    'externalCount',
-    'hasStation',
-    'lineCount'
+    'hasNode',
+    'layerCount',
+    'nodeHash',
+    'nodeIdFromHash',
+    'selectRelated'
   ]);
-  for (const key of Object.keys(map)) {
-    if (key === 'LINE_NAMES' || key === 'LINE_COLORS') continue;
-    assert.equal(typeof map[key], 'function', `${key} should be a function`);
+  for (const key of ['createNodeModel', 'createOrder', 'createEdgeModel', 'hasNode', 'adjacentId', 'layerCount', 'countByLayer', 'defaultMeta', 'selectRelated', 'nodeIdFromHash', 'nodeHash']) {
+    assert.equal(typeof atlas[key], 'function', `${key} should be a function`);
   }
 });
 
-test('LINE_NAMES and LINE_COLORS map every supported line', () => {
-  assert.deepEqual(map.LINE_NAMES, {
-    data: 'DATA',
+test('layers are ordered and mapped to names and colours', () => {
+  assert.deepEqual(atlas.LAYER_ORDER, ['surfaces', 'agency', 'intelligence', 'automation', 'trust']);
+  assert.deepEqual(atlas.LAYER_NAMES, {
+    surfaces: 'SURFACES',
     agency: 'AGENCY',
-    trust: 'TRUST',
-    external: 'EXTERNAL'
+    intelligence: 'INTELLIGENCE',
+    automation: 'AUTOMATION',
+    trust: 'TRUST'
   });
-  assert.deepEqual(map.LINE_COLORS, {
-    data: 'teal',
-    agency: 'violet',
-    trust: 'acid',
-    external: 'orange'
-  });
-  assert.deepEqual(Object.keys(map.LINE_NAMES).sort(), Object.keys(map.LINE_COLORS).sort());
+  assert.deepEqual(Object.keys(atlas.LAYER_NAMES).sort(), Object.keys(atlas.LAYER_COLORS).sort());
+  assert.deepEqual(Object.keys(atlas.LAYER_NAMES).sort(), [...atlas.LAYER_ORDER].sort());
+  for (const colour of Object.values(atlas.LAYER_COLORS)) {
+    assert.match(colour, /^#[0-9a-f]{6}$/i);
+  }
 });
 
-test('createStationModel parses dataset and label into a station record', () => {
-  const model = map.createStationModel([stationElement()]);
+test('legacy aliases point to non-empty canonical ids', () => {
+  assert.ok(atlas.LEGACY_ALIASES.openwebui === 'rag');
+  assert.ok(atlas.LEGACY_ALIASES.opencode === 'agenthub');
+  assert.ok(atlas.LEGACY_ALIASES.n8n === 'workflow');
+  for (const [legacy, canonical] of Object.entries(atlas.LEGACY_ALIASES)) {
+    assert.equal(typeof legacy, 'string');
+    assert.equal(typeof canonical, 'string');
+    assert.notEqual(legacy, '');
+    assert.notEqual(canonical, '');
+  }
+});
+
+test('createNodeModel parses dataset, labels, tools, boundary and failure metadata', () => {
+  const model = atlas.createNodeModel([nodeElement()]);
   assert.deepEqual(model, {
-    n8n: {
-      line: 'data',
+    workflow: {
+      node: 'workflow',
+      layer: 'automation',
       position: 2,
-      title: 'n8n',
-      subtitle: 'Workflows and ETL',
+      title: 'Workflow engine',
+      subtitle: 'ingest · route · enrich',
       description: 'Workflows ingest and route content.',
-      tools: ['n8n', 'ETL', 'Routing']
+      tools: ['n8n', 'ETL', 'Routing'],
+      boundary: 'Bounded by policy.',
+      failure: 'Runs are retryable.',
+      external: false
     }
   });
 });
 
-test('createStationModel coerces position to a number and splits tools on pipes', () => {
-  const model = map.createStationModel([
-    stationElement({ station: 'a', position: '01', tools: 'one|two|three' }),
-    stationElement({ station: 'b', position: '0', tools: 'solo' }),
-    stationElement({ station: 'c', position: '5', tools: 'A|B', title: 'C title' })
+test('createNodeModel coerces positions, drops empty tools and detects external boundary nodes', () => {
+  const model = atlas.createNodeModel([
+    nodeElement({ node: 'a', position: '01', tools: 'one|two|three' }),
+    nodeElement({ node: 'b', position: '0', tools: '' }),
+    nodeElement({ node: 'models', layer: 'intelligence', position: '4', external: true, title: 'External model APIs' })
   ]);
   assert.equal(model.a.position, 1);
   assert.equal(model.b.position, 0);
-  assert.equal(model.c.position, 5);
   assert.deepEqual(model.a.tools, ['one', 'two', 'three']);
-  assert.deepEqual(model.b.tools, ['solo']);
-  assert.deepEqual(model.c.tools, ['A', 'B']);
-  assert.equal(model.c.title, 'C title');
+  assert.deepEqual(model.b.tools, []);
+  assert.equal(model.models.external, true);
+  assert.equal(model.a.external, false);
+  assert.equal(model.models.title, 'External model APIs');
 });
 
-test('createStationModel keeps document order and handles an empty list', () => {
-  const model = map.createStationModel([
-    stationElement({ station: 'first' }),
-    stationElement({ station: 'second' })
+test('createNodeModel keeps document order and handles empty input', () => {
+  const model = atlas.createNodeModel([
+    nodeElement({ node: 'first' }),
+    nodeElement({ node: 'second' })
   ]);
   assert.deepEqual(Object.keys(model), ['first', 'second']);
-  assert.deepEqual(map.createStationModel([]), {});
+  assert.deepEqual(atlas.createNodeModel([]), {});
+});
+
+test('createNodeModel falls back to the node id when labels are missing', () => {
+  const element = {
+    dataset: { node: 'bare', layer: 'trust', position: '1', tools: '', description: '', boundary: '', failure: '' },
+    querySelector() { return null; }
+  };
+  const model = atlas.createNodeModel([element]);
+  assert.equal(model.bare.title, 'bare');
+  assert.equal(model.bare.subtitle, '');
+  assert.equal(model.bare.external, false);
 });
 
 test('createOrder follows DOM order', () => {
-  const elements = ORDER_16.map(id => stationElement({ station: id }));
-  assert.deepEqual(map.createOrder(elements), ORDER_16);
-  assert.deepEqual(map.createOrder([]), []);
+  const elements = ORDER_19.map(node => nodeElement({ node }));
+  assert.deepEqual(atlas.createOrder(elements), ORDER_19);
+  assert.deepEqual(atlas.createOrder([]), []);
 });
 
-test('hasStation accepts own keys and rejects inherited Object keys', () => {
-  const stations = map.createStationModel([
-    stationElement({ station: 'sources' }),
-    stationElement({ station: 'toString' })
+test('createEdgeModel parses logical edges and defaults kind to flow', () => {
+  const edges = atlas.createEdgeModel([
+    edgeElement(),
+    edgeElement({ edge: 'human-workspace', from: 'human', to: 'workspace', dir: 'both' }),
+    edgeElement({ edge: 'agenthub-models', kind: 'boundary', from: 'agenthub', to: 'models' })
   ]);
-  assert.equal(map.hasStation(stations, 'sources'), true);
-  assert.equal(map.hasStation(stations, 'toString'), true, 'own key shadows the prototype');
+  assert.deepEqual(edges, [
+    { id: 'agenthub-tools', from: 'agenthub', to: 'tools', kind: 'flow', both: false },
+    { id: 'human-workspace', from: 'human', to: 'workspace', kind: 'flow', both: true },
+    { id: 'agenthub-models', from: 'agenthub', to: 'models', kind: 'boundary', both: false }
+  ]);
+  assert.deepEqual(atlas.createEdgeModel([]), []);
+});
 
-  const empty = {};
-  for (const key of [
-    'toString', 'constructor', 'hasOwnProperty', 'valueOf', '__proto__',
-    'isPrototypeOf', 'propertyIsEnumerable', 'toLocaleString', 'length'
-  ]) {
-    assert.equal(map.hasStation(empty, key), false, `${key} must not be treated as a station`);
+test('hasNode is safe against prototype keys', () => {
+  const nodes = { workflow: { layer: 'automation' } };
+  assert.equal(atlas.hasNode(nodes, 'workflow'), true);
+  assert.equal(atlas.hasNode(nodes, 'toString'), false);
+  assert.equal(atlas.hasNode(nodes, '__proto__'), false);
+  assert.equal(atlas.hasNode(nodes, 'constructor'), false);
+  assert.equal(atlas.hasNode(nodes, 'missing'), false);
+});
+
+test('adjacentId walks the ordered model cyclically', () => {
+  assert.equal(atlas.adjacentId(ORDER_19, 'human', 1), 'workspace');
+  assert.equal(atlas.adjacentId(ORDER_19, 'human', -1), 'recovery');
+  assert.equal(atlas.adjacentId(ORDER_19, 'recovery', 1), 'human');
+  assert.equal(atlas.adjacentId(ORDER_19, 'missing', 1), null);
+  assert.equal(atlas.adjacentId([], 'human', 1), null);
+  assert.equal(atlas.adjacentId(['only'], 'only', 1), 'only');
+});
+
+test('layer counts match the 19 capability model', () => {
+  const nodes = fullModel();
+  assert.equal(atlas.layerCount(nodes, ORDER_19), 5);
+  assert.equal(atlas.countByLayer(nodes, ORDER_19, 'surfaces'), 3);
+  assert.equal(atlas.countByLayer(nodes, ORDER_19, 'agency'), 3);
+  assert.equal(atlas.countByLayer(nodes, ORDER_19, 'intelligence'), 4);
+  assert.equal(atlas.countByLayer(nodes, ORDER_19, 'automation'), 3);
+  assert.equal(atlas.countByLayer(nodes, ORDER_19, 'trust'), 6);
+  assert.equal(atlas.countByLayer(nodes, ORDER_19, 'missing'), 0);
+});
+
+test('defaultMeta reports capability, layer and trust control totals', () => {
+  const nodes = fullModel();
+  assert.deepEqual(atlas.defaultMeta(nodes, ORDER_19), ['19 capabilities', '5 layers', '6 trust controls']);
+  const single = { only: { layer: 'trust' } };
+  assert.deepEqual(atlas.defaultMeta(single, ['only']), ['1 capability', '1 layer', '1 trust control']);
+  assert.deepEqual(atlas.defaultMeta({}, []), ['0 capabilities', '0 layers', '0 trust controls']);
+});
+
+test('selectRelated returns active edges and distinct neighbour nodes', () => {
+  const edges = [
+    { id: 'e1', from: 'agenthub', to: 'tools' },
+    { id: 'e2', from: 'rag', to: 'agenthub' },
+    { id: 'e3', from: 'gate', to: 'human' },
+    { id: 'e4', from: 'human', to: 'workspace' }
+  ];
+  const result = atlas.selectRelated(edges, 'agenthub');
+  assert.deepEqual(result.edges, ['e1', 'e2']);
+  assert.deepEqual(result.nodes, ['tools', 'rag']);
+  assert.deepEqual(atlas.selectRelated(edges, 'missing'), { edges: [], nodes: [] });
+});
+
+test('selectRelated keeps a shared neighbour once', () => {
+  const edges = [
+    { id: 'a', from: 'rag', to: 'vector' },
+    { id: 'b', from: 'workflow', to: 'vector' }
+  ];
+  const result = atlas.selectRelated(edges, 'vector');
+  assert.deepEqual(result.edges, ['a', 'b']);
+  assert.deepEqual(result.nodes, ['rag', 'workflow']);
+});
+
+test('nodeIdFromHash parses current deep links and legacy v6 aliases', () => {
+  const nodes = fullModel();
+  assert.equal(atlas.nodeIdFromHash('#atlas-rag', nodes), 'rag');
+  assert.equal(atlas.nodeIdFromHash('#atlas-openwebui', nodes), 'rag');
+  assert.equal(atlas.nodeIdFromHash('#atlas-models', nodes), 'models');
+  assert.equal(atlas.nodeIdFromHash('#map-openwebui', nodes), 'rag');
+  assert.equal(atlas.nodeIdFromHash('#map-opencode', nodes), 'agenthub');
+  assert.equal(atlas.nodeIdFromHash('#map-n8n', nodes), 'workflow');
+  assert.equal(atlas.nodeIdFromHash('#map-network', nodes), 'identity');
+  assert.equal(atlas.nodeIdFromHash('#atlas-identity', nodes), 'identity');
+});
+
+test('nodeIdFromHash rejects unknown, malformed and prototype-pollution hashes', () => {
+  const nodes = fullModel();
+  for (const hash of ['', '#', '#atlas-', '#atlas-missing', '#map-missing', '#atlas-toString', '#atlas-__proto__', '#atlas-constructor', 'atlas-rag', '#other-rag', '#atlas-rag-extra!', null, undefined]) {
+    assert.equal(atlas.nodeIdFromHash(hash, nodes), null, `hash ${String(hash)} should be rejected`);
   }
-
-  const inheritedOnly = Object.create({ ghost: { line: 'data' } });
-  assert.equal(map.hasStation(inheritedOnly, 'ghost'), false);
-  assert.equal(map.hasStation(empty, ''), false);
+  const hostile = { rag: { layer: 'intelligence' } };
+  assert.equal(atlas.nodeIdFromHash('#atlas-__proto__', hostile), null);
+  assert.equal(atlas.nodeIdFromHash('#map-toString', hostile), null);
 });
 
-test('adjacentId walks forward and backward with wraparound', () => {
-  assert.equal(map.adjacentId(ORDER_16, 'sources', 1), 'n8n');
-  assert.equal(map.adjacentId(ORDER_16, 'sources', -1), 'models', 'first wraps to last');
-  assert.equal(map.adjacentId(ORDER_16, 'models', 1), 'sources', 'last wraps to first');
-  assert.equal(map.adjacentId(ORDER_16, 'models', -1), 'observability');
-  assert.equal(map.adjacentId(ORDER_16, 'n8n', 0), 'n8n');
-});
-
-test('adjacentId normalises multi-step and multi-wrap deltas', () => {
-  assert.equal(map.adjacentId(ORDER_16, 'records', 2), 'opencode');
-  assert.equal(map.adjacentId(ORDER_16, 'human', -2), 'qdrant');
-  assert.equal(map.adjacentId(ORDER_16, 'sources', ORDER_16.length), 'sources');
-  assert.equal(map.adjacentId(ORDER_16, 'sources', ORDER_16.length + 3), 'qdrant');
-  assert.equal(map.adjacentId(ORDER_16, 'n8n', -ORDER_16.length - 1), 'sources');
-  assert.equal(map.adjacentId(ORDER_16, 'sources', 16 * 5), 'sources');
-});
-
-test('adjacentId returns null for unknown ids and supports a single station', () => {
-  assert.equal(map.adjacentId(ORDER_16, 'missing', 1), null);
-  assert.equal(map.adjacentId(ORDER_16, 'toString', 1), null);
-  assert.equal(map.adjacentId([], 'sources', 1), null);
-  assert.equal(map.adjacentId(['only'], 'only', 1), 'only');
-  assert.equal(map.adjacentId(['only'], 'only', -1), 'only');
-});
-
-test('lineCount counts distinct non-external lines', () => {
-  const order = ['a', 'b', 'c', 'd', 'e'];
-  const stations = {
-    a: { line: 'data' },
-    b: { line: 'data' },
-    c: { line: 'trust' },
-    d: { line: 'external' },
-    e: { line: 'agency' }
-  };
-  assert.equal(map.lineCount(stations, order), 3);
-  assert.equal(map.lineCount(stations, order.slice(0, 2)), 1);
-  assert.equal(map.lineCount(stations, ['d']), 0);
-  assert.equal(map.lineCount(stations, []), 0);
-});
-
-test('externalCount counts external stations in order', () => {
-  const stations = {
-    a: { line: 'data' },
-    b: { line: 'external' },
-    c: { line: 'external' },
-    d: { line: 'trust' }
-  };
-  assert.equal(map.externalCount(['a', 'b', 'c', 'd'], stations), 2);
-  assert.equal(map.externalCount(['a', 'd'], stations), 0);
-  assert.equal(map.externalCount([], stations), 0);
-});
-
-test('defaultMeta renders the v6.2 default 3-line metadata', () => {
-  const stations = stationsFor(ORDER_16, id =>
-    ['sources', 'n8n', 'openwebui', 'qdrant', 'records'].includes(id) ? 'data'
-      : ['human', 'opencode', 'mcp', 'decisions', 'outcomes'].includes(id) ? 'agency'
-        : id === 'models' ? 'external' : 'trust');
-  assert.deepEqual(map.defaultMeta(stations, ORDER_16), [
-    '16 stations',
-    '3 lines',
-    '1 external boundary'
-  ]);
-});
-
-test('defaultMeta pluralises external boundaries and reports zero', () => {
-  const stations = {
-    a: { line: 'data' },
-    b: { line: 'trust' },
-    c: { line: 'external' },
-    d: { line: 'external' }
-  };
-  assert.deepEqual(map.defaultMeta(stations, ['a', 'b', 'c', 'd']), [
-    '4 stations',
-    '2 lines',
-    '2 external boundaries'
-  ]);
-  assert.deepEqual(map.defaultMeta(stations, ['a', 'b']), [
-    '2 stations',
-    '2 lines',
-    '0 external boundaries'
-  ]);
-});
-
-test('defaultMeta singularises one station and one line', () => {
-  assert.deepEqual(map.defaultMeta({ a: { line: 'data' } }, ['a']), [
-    '1 station',
-    '1 line',
-    '0 external boundaries'
-  ]);
-  assert.deepEqual(map.defaultMeta({ a: { line: 'data' }, b: { line: 'data' } }, ['a', 'b']), [
-    '2 stations',
-    '1 line',
-    '0 external boundaries'
-  ]);
-});
-
-test('defaultMeta always returns exactly three strings', () => {
-  const stations = stationsFor(ORDER_16, () => 'data');
-  const meta = map.defaultMeta(stations, ORDER_16);
-  assert.equal(meta.length, 3);
-  assert.equal(meta.every(value => typeof value === 'string'), true);
-  assert.equal(meta.some(value => value.includes('\u2014')), false);
+test('nodeHash returns a canonical atlas fragment', () => {
+  assert.equal(atlas.nodeHash('rag'), '#atlas-rag');
+  assert.equal(atlas.nodeHash('systems'), '#atlas-systems');
 });

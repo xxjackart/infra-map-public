@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Browser regression checks for the infra-map v6.2 artifact.
+"""Browser regression checks for the infra-map v7 Architecture Atlas artifact.
 
 Serves the repository root on 127.0.0.1:4175, loads tests/run.html in real
-headless Chrome (same-origin iframe of /docs/index.html), lets the runner drive
-clicks and assertions, then parses the dumped DOM for data-status="passed".
+headless Chrome (desktop and mobile iframes of /docs/index.html), lets the
+runner drive clicks and assertions, then parses the dumped DOM for
+data-status="passed".
 
 Chrome is located via CHROME_BIN or standard macOS/Linux install paths.
 No third-party packages are required.
@@ -31,12 +32,24 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 PORT = 4175
 RUNNER = "/tests/run.html"
-PREFLIGHT = ["/docs/index.html", "/docs/map.js", "/docs/icons/n8n.svg", "/tests/run.html"]
+PREFLIGHT = [
+    "/docs/index.html",
+    "/docs/map.js",
+    "/docs/social-preview.png",
+    "/docs/icons/n8n.svg",
+    "/tests/run.html",
+]
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003 - stdlib signature
         pass
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def start_server(port: int = PORT) -> ThreadingHTTPServer:
@@ -125,7 +138,7 @@ def chrome_command(chrome: str, profile: str, url: str) -> list[str]:
         "--metrics-recording-only",
         "--mute-audio",
         "--force-device-scale-factor=1",
-        "--window-size=1600,1200",
+        "--window-size=1700,2400",
         f"--user-data-dir={profile}",
         "--virtual-time-budget=45000",
         "--dump-dom",
@@ -199,7 +212,10 @@ def main() -> int:
         return 1
 
     if completed.returncode != 0:
-        print(f"WARN: Chrome exited with code {completed.returncode} despite passed runner", file=sys.stderr)
+        print(
+            f"WARN: Chrome exited with code {completed.returncode} despite passed runner",
+            file=sys.stderr,
+        )
     print("browser checks: PASSED")
     return 0
 

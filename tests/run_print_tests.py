@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Print regression checks for the infra-map v6.2 artifact.
+"""Print regression checks for the infra-map v7 Architecture Atlas artifact.
 
 Serves the repository root on 127.0.0.1:4176, prints /docs/index.html with real
 headless Chrome (--print-to-pdf), validates the PDF structure and size, and
 asserts the print stylesheet scales with transform, never with zoom.
-
-Stdlib only. Chrome is located through CHROME_BIN or standard install paths
-(shared with tests/run_browser_tests.py).
 """
 
 from __future__ import annotations
@@ -30,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 PORT = 4176
 URL = f"http://{HOST}:{PORT}/docs/index.html"
-URL_SELECTED = f"{URL}#map-n8n"
+URL_SELECTED = f"{URL}#atlas-workflow"
 
 
 class Checker:
@@ -41,7 +38,7 @@ class Checker:
     def check(self, name: str, fn) -> None:
         try:
             fn()
-        except Exception as exc:  # noqa: BLE001 - report any harness failure
+        except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
             self.failures.append((name, detail))
             print(f"[FAIL] {name} :: {detail}")
@@ -68,7 +65,7 @@ def braced_block(text: str, marker: str) -> str:
         elif char == "}":
             depth -= 1
             if depth == 0:
-                return text[opening + 1:index]
+                return text[opening + 1 : index]
     raise AssertionError(f"unterminated CSS block for {marker}")
 
 
@@ -135,28 +132,49 @@ def main() -> int:
             print_css = braced_block(html_text, "@media print")
             canvas = re.search(r"\.atlas-canvas\s*\{([^}]*)\}", print_css)
             expect(canvas is not None, "print CSS must style .atlas-canvas")
-            expect(re.search(r"transform:\s*scale\(\s*(?:\.8|0\.8)\s*\)", canvas.group(1)) is not None,
-                   "print CSS must contain transform: scale(.8)")
-            expect("transform-origin: top left" in canvas.group(1),
-                   "print canvas transform must anchor at top left")
-            expect(not re.search(r"(?<![\w-])zoom\s*:", print_css),
-                   "print CSS must not declare zoom")
+            expect(
+                re.search(r"transform:\s*scale\(\s*\.58\s*\)", canvas.group(1)) is not None,
+                "print CSS must contain transform: scale(.58)",
+            )
+            expect(
+                "transform-origin: top left" in canvas.group(1),
+                "print canvas transform must anchor at top left",
+            )
+            expect(
+                not re.search(r"(?<![\w-])zoom\s*:", print_css), "print CSS must not declare zoom"
+            )
             expect("zoom" not in print_css, "print CSS must not contain the zoom keyword")
             viewport = re.search(r"\.atlas-viewport\s*\{([^}]*)\}", print_css)
             expect(viewport is not None, "print CSS must style .atlas-viewport")
-            expect("overflow: visible" in viewport.group(1), "print viewport must not clip the scaled canvas")
-            expect(re.search(r"height:\s*512px", viewport.group(1)) is not None,
-                   "print viewport height must equal 640 * 0.8")
-            station = re.search(r"\.station\s*\{([^}]*)\}", print_css)
-            expect(station is not None, "print CSS must style .station")
-            expect(re.search(r"opacity:\s*1\s*!important", station.group(1)) is not None,
-                   "print stations must be fully opaque")
-            expect(re.search(r"@page\s*\{[^}]*size:\s*A4 landscape", html_text) is not None,
-                   "print page must be A4 landscape")
-            expect(re.search(r"@page\s*\{[^}]*margin:\s*10mm", html_text) is not None,
-                   "print page margin must be 10mm")
-            expect(re.search(r"\.station-copy small \{ color: #333 !important; \}", print_css) is not None,
-                   "print subtitle rule must override the dimmed-station selector")
+            expect(
+                "overflow: hidden" in viewport.group(1),
+                "print viewport must contain the scaled canvas",
+            )
+            expect(
+                re.search(r"height:\s*432px", viewport.group(1)) is not None,
+                "print viewport height must match the scaled canvas",
+            )
+            node = re.search(r"\.node\s*\{([^}]*)\}", print_css)
+            expect(node is not None, "print CSS must style .node")
+            expect(
+                re.search(r"opacity:\s*1\s*!important", node.group(1)) is not None,
+                "print nodes must be fully opaque",
+            )
+            expect("zoom" not in print_css, "print block must not use zoom")
+            expect(
+                re.search(r"@page\s*\{[^}]*size:\s*A4 landscape", html_text) is not None,
+                "print page must be A4 landscape",
+            )
+            expect(
+                re.search(r"@page\s*\{[^}]*margin:\s*10mm", html_text) is not None,
+                "print page margin must be 10mm",
+            )
+            expect(
+                ".node-copy small { color: #333 !important; }" in print_css,
+                "print subtitle rule must override the dimmed-node selector",
+            )
+            expect(".atlas-toolbar { display: none !important" in print_css or "display: none !important" in print_css, "print must hide interactive controls")
+            expect(".atlas-toolbar" in print_css and ".detail-actions" in print_css, "print must hide toolbar and actions")
 
         def pdf_exists() -> None:
             expect(pdf.is_file(), f"PDF file missing: {pdf}")
@@ -164,15 +182,17 @@ def main() -> int:
 
         def pdf_valid() -> None:
             expect(data.startswith(b"%PDF-"), "PDF header missing")
-            expect(re.search(rb"%PDF-1\.[4-7]", data[:16]) is not None,
-                   f"unexpected PDF version: {data[:8]!r}")
+            expect(
+                re.search(rb"%PDF-1\.[4-7]", data[:16]) is not None,
+                f"unexpected PDF version: {data[:8]!r}",
+            )
             expect(b"%%EOF" in data[-2048:], "PDF trailer %%EOF missing")
             expect(re.search(rb"/Type\s*/Page(?!s)", data) is not None, "no page object in PDF")
             expect(re.search(rb"/Type\s*/Pages", data) is not None, "no pages tree in PDF")
 
         def pdf_geometry() -> None:
             page_count = len(re.findall(rb"/Type\s*/Page(?!s)", data))
-            expect(page_count >= 1, f"expected at least one page, got {page_count}")
+            expect(2 <= page_count <= 12, f"expected 2-12 pages, got {page_count}")
             media = re.search(
                 rb"/MediaBox\s*\[\s*0(?:\.0+)?\s+0(?:\.0+)?\s+"
                 rb"(842(?:\.\d+)?|841\.\d+)\s+(595(?:\.\d+)?|594\.\d+)\s*\]",
@@ -183,29 +203,40 @@ def main() -> int:
 
         def chrome_invocation() -> None:
             expect(completed is not None, "Chrome print-to-pdf timed out after 120s")
-            expect(completed.returncode == 0,
-                   f"Chrome exited {completed.returncode}: {completed.stderr.strip()[-1500:]}")
+            expect(
+                completed.returncode == 0,
+                f"Chrome exited {completed.returncode}: {completed.stderr.strip()[-1500:]}",
+            )
 
         checker.check("Chrome print-to-pdf invocation succeeds", chrome_invocation)
-        checker.check("print CSS uses transform: scale(.8) and no zoom", css_contract)
+        checker.check("print CSS uses transform scale(.58) and no zoom", css_contract)
         checker.check("Chrome produced a non-empty PDF file", pdf_exists)
         checker.check("PDF header, trailer and page tree are valid", pdf_valid)
-        checker.check("PDF is A4 landscape with at least one page", pdf_geometry)
+        checker.check("PDF is A4 landscape with 2-12 pages", pdf_geometry)
 
         def selected_station_pdf() -> None:
             selected_pdf = workdir / "infra-map-selected.pdf"
             selected_command = command.copy()
             selected_command[command.index(URL)] = URL_SELECTED
-            selected_command[command.index(f"--print-to-pdf={pdf}")] = f"--print-to-pdf={selected_pdf}"
-            selected = subprocess.run(selected_command, capture_output=True, text=True, timeout=120, cwd=str(ROOT))
-            expect(selected.returncode == 0, f"selected-station print failed: {selected.stderr.strip()[-800:]}")
+            selected_command[command.index(f"--print-to-pdf={pdf}")] = (
+                f"--print-to-pdf={selected_pdf}"
+            )
+            selected = subprocess.run(
+                selected_command, capture_output=True, text=True, timeout=120, cwd=str(ROOT)
+            )
+            expect(
+                selected.returncode == 0,
+                f"selected-node print failed: {selected.stderr.strip()[-800:]}",
+            )
             selected_data = selected_pdf.read_bytes() if selected_pdf.is_file() else b""
-            expect(selected_data.startswith(b"%PDF-"), "selected-station PDF header missing")
-            expect(len(selected_data) > 1000, "selected-station PDF is empty")
-            expect(b"%%EOF" in selected_data[-2048:], "selected-station PDF trailer missing")
-            print(f"[INFO] selected-station PDF size={len(selected_data)} bytes")
+            expect(selected_data.startswith(b"%PDF-"), "selected-node PDF header missing")
+            expect(len(selected_data) > 1000, "selected-node PDF is empty")
+            expect(b"%%EOF" in selected_data[-2048:], "selected-node PDF trailer missing")
+            pages = len(re.findall(rb"/Type\s*/Page(?!s)", selected_data))
+            expect(2 <= pages <= 12, f"selected-node PDF page count out of range: {pages}")
+            print(f"[INFO] selected-node PDF pages={pages}, size={len(selected_data)} bytes")
 
-        checker.check("print after station selection preserves subtitle styling", selected_station_pdf)
+        checker.check("print after node selection preserves subtitle styling", selected_station_pdf)
     finally:
         server.shutdown()
         server.server_close()

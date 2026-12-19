@@ -1,85 +1,191 @@
 (function (root, factory) {
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
-  else root.InfraMap = api;
+  else root.InfraAtlas = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
-  const LINE_NAMES = { data: 'DATA', agency: 'AGENCY', trust: 'TRUST', external: 'EXTERNAL' };
-  const LINE_COLORS = { data: 'teal', agency: 'violet', trust: 'acid', external: 'orange' };
+  const LAYER_NAMES = {
+    surfaces: 'SURFACES',
+    agency: 'AGENCY',
+    intelligence: 'INTELLIGENCE',
+    automation: 'AUTOMATION',
+    trust: 'TRUST'
+  };
 
-  function createStationModel(elements) {
+  const LAYER_COLORS = {
+    surfaces: '#efb562',
+    agency: '#ff8b70',
+    intelligence: '#6bd5e6',
+    automation: '#8ad9a8',
+    trust: '#9db7ff'
+  };
+
+  const LAYER_ORDER = ['surfaces', 'agency', 'intelligence', 'automation', 'trust'];
+
+  // Old v6.2 deep links keep working after the redesign.
+  const LEGACY_ALIASES = {
+    n8n: 'workflow',
+    openwebui: 'rag',
+    qdrant: 'vector',
+    opencode: 'agenthub',
+    mcp: 'tools',
+    decisions: 'gate',
+    outcomes: 'surfaces',
+    network: 'identity',
+    caddy: 'edge',
+    infisical: 'secrets'
+  };
+
+  const HASH_PATTERN = /^#(?:atlas-|map-)([a-z0-9-]+)$/;
+  const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+
+  function createNodeModel(elements) {
     return Object.fromEntries(elements.map(element => {
       const data = element.dataset;
-      return [data.station, {
-        line: data.line,
+      const strong = element.querySelector('strong');
+      const small = element.querySelector('small');
+      return [data.node, {
+        node: data.node,
+        layer: data.layer,
         position: Number(data.position),
-        title: element.querySelector('strong').textContent,
-        subtitle: data.detail,
-        description: data.description,
-        tools: data.tools.split('|')
+        title: strong ? strong.textContent : data.node,
+        subtitle: small ? small.textContent : '',
+        description: data.description || '',
+        tools: (data.tools || '').split('|').filter(Boolean),
+        boundary: data.boundary || '',
+        failure: data.failure || '',
+        external: Boolean(element.classList && element.classList.contains('node-external'))
       }];
     }));
   }
 
   function createOrder(elements) {
-    return elements.map(element => element.dataset.station);
+    return elements.map(element => element.dataset.node);
   }
 
-  function hasStation(stations, id) {
-    return Object.hasOwn(stations, id);
+  function createEdgeModel(elements) {
+    return elements.map(element => ({
+      id: element.dataset.edge,
+      from: element.dataset.from,
+      to: element.dataset.to,
+      kind: element.dataset.kind || 'flow',
+      both: element.dataset.dir === 'both'
+    }));
+  }
+
+  function hasNode(nodes, id) {
+    return hasOwn(nodes, id);
   }
 
   function adjacentId(order, id, delta) {
     const index = order.indexOf(id);
-    if (index < 0) return null;
+    if (index < 0 || !order.length) return null;
     return order[(index + delta + order.length) % order.length];
   }
 
-  function lineCount(stations, order) {
-    return new Set(order.map(id => stations[id].line).filter(line => line !== 'external')).size;
+  function layerCount(nodes, order) {
+    return new Set(order.map(id => nodes[id] && nodes[id].layer).filter(Boolean)).size;
   }
 
-  function externalCount(order, stations) {
-    return order.filter(id => stations[id].line === 'external').length;
+  function countByLayer(nodes, order, layer) {
+    return order.filter(id => nodes[id] && nodes[id].layer === layer).length;
   }
 
-  function defaultMeta(stations, order) {
-    const external = externalCount(order, stations);
-    const stationTotal = order.length;
-    const lineTotal = lineCount(stations, order);
+  function defaultMeta(nodes, order) {
+    const total = order.length;
+    const layers = layerCount(nodes, order);
+    const trust = countByLayer(nodes, order, 'trust');
     return [
-      `${stationTotal} ${stationTotal === 1 ? 'station' : 'stations'}`,
-      `${lineTotal} ${lineTotal === 1 ? 'line' : 'lines'}`,
-      `${external} external ${external === 1 ? 'boundary' : 'boundaries'}`
+      `${total} ${total === 1 ? 'capability' : 'capabilities'}`,
+      `${layers} ${layers === 1 ? 'layer' : 'layers'}`,
+      `${trust} trust ${trust === 1 ? 'control' : 'controls'}`
     ];
   }
 
-  return { LINE_NAMES, LINE_COLORS, createStationModel, createOrder, hasStation, adjacentId, lineCount, externalCount, defaultMeta };
+  function selectRelated(edges, id) {
+    const active = [];
+    const related = new Set();
+    for (const edge of edges) {
+      if (edge.from === id || edge.to === id) {
+        active.push(edge.id);
+        if (edge.from !== id) related.add(edge.from);
+        if (edge.to !== id) related.add(edge.to);
+      }
+    }
+    related.delete(id);
+    return { edges: active, nodes: [...related] };
+  }
+
+  function nodeIdFromHash(hash, nodes, aliases = LEGACY_ALIASES) {
+    const match = HASH_PATTERN.exec(String(hash || ''));
+    if (!match) return null;
+    let id = match[1];
+    if (!hasNode(nodes, id)) {
+      if (aliases && hasOwn(aliases, id)) id = aliases[id];
+      else return null;
+    }
+    return hasNode(nodes, id) ? id : null;
+  }
+
+  function nodeHash(id) {
+    return `#atlas-${id}`;
+  }
+
+  return {
+    LAYER_NAMES,
+    LAYER_COLORS,
+    LAYER_ORDER,
+    LEGACY_ALIASES,
+    createNodeModel,
+    createOrder,
+    createEdgeModel,
+    hasNode,
+    adjacentId,
+    layerCount,
+    countByLayer,
+    defaultMeta,
+    selectRelated,
+    nodeIdFromHash,
+    nodeHash
+  };
 });
 
 if (typeof document !== 'undefined') {
-  const stationElements = [...document.querySelectorAll('.station')];
-  const STATIONS = InfraMap.createStationModel(stationElements);
-  const ORDER = InfraMap.createOrder(stationElements);
-  const { LINE_NAMES, LINE_COLORS } = InfraMap;
-  const atlas = document.getElementById('atlas');
+  const InfraAtlas = globalThis.InfraAtlas;
+  const nodeElements = [...document.querySelectorAll('.node')];
+  const edgeElements = [...document.querySelectorAll('.edge')];
+  const NODES = InfraAtlas.createNodeModel(nodeElements);
+  const ORDER = InfraAtlas.createOrder(nodeElements);
+  const EDGES = InfraAtlas.createEdgeModel(edgeElements);
+  const { LAYER_NAMES, LAYER_COLORS, LEGACY_ALIASES } = InfraAtlas;
+  const shell = document.getElementById('atlas-shell');
   const viewport = document.getElementById('atlas-viewport');
   const resetButton = document.getElementById('atlas-reset');
-  const status = document.getElementById('line-status');
+  const status = document.getElementById('atlas-status');
+  const viewButtons = [...document.querySelectorAll('.view-btn')];
+  const edgeLabels = [...document.querySelectorAll('.edge-label')];
+  const panHint = document.querySelector('.map-pan-hint');
   const detailIcon = document.getElementById('detail-icon');
   const detailKicker = document.getElementById('detail-kicker');
   const detailTitle = document.getElementById('detail-title');
   const detailDescription = document.getElementById('detail-description');
   const detailTools = document.getElementById('detail-tools');
+  const detailBoundary = document.getElementById('detail-boundary');
+  const detailFailure = document.getElementById('detail-failure');
   const previousButton = document.getElementById('detail-prev');
   const nextButton = document.getElementById('detail-next');
-  const SCROLL_BEHAVIOR = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
-  const DEFAULT_DETAIL = {
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const SCROLL_BEHAVIOR = reduceMotion ? 'auto' : 'smooth';
+  const DEFAULT = {
     icon: detailIcon.cloneNode(true),
     kicker: detailKicker.textContent,
     title: detailTitle.textContent,
-    description: detailDescription.textContent
+    description: detailDescription.textContent,
+    boundary: detailBoundary.textContent,
+    failure: detailFailure.textContent,
+    tools: [...detailTools.childNodes].map(node => node.cloneNode(true))
   };
   let selectedId = null;
+  let currentView = 'system';
 
   function makeChip(text) {
     const chip = document.createElement('span');
@@ -87,12 +193,9 @@ if (typeof document !== 'undefined') {
     return chip;
   }
 
-  function fillDefaultMeta() {
-    detailTools.replaceChildren(...InfraMap.defaultMeta(STATIONS, ORDER).map(makeChip));
-  }
-
   function updatePanHint() {
-    document.querySelector('.map-pan-hint').style.display = viewport.scrollWidth > viewport.clientWidth ? 'block' : 'none';
+    if (!panHint) return;
+    panHint.style.display = viewport.scrollWidth > viewport.clientWidth + 1 ? 'inline' : 'none';
   }
 
   if ('ResizeObserver' in window) new ResizeObserver(updatePanHint).observe(viewport);
@@ -102,78 +205,162 @@ if (typeof document !== 'undefined') {
   function ensureVisible(element) {
     const view = viewport.getBoundingClientRect();
     const box = element.getBoundingClientRect();
-    if (box.left < view.left + 18) viewport.scrollLeft -= view.left + 18 - box.left;
-    if (box.right > view.right - 18) viewport.scrollLeft += box.right - (view.right - 18);
+    const margin = 24;
+    if (box.left < view.left + margin) scrollViewportBy(box.left - (view.left + margin) - margin);
+    else if (box.right > view.right - margin) scrollViewportBy(box.right - (view.right - margin) + margin);
   }
 
-  function selectStation(id, options = {}) {
-    if (!InfraMap.hasStation(STATIONS, id)) return;
-    const station = STATIONS[id];
+  function scrollViewportBy(delta) {
+    viewport.scrollLeft += delta;
+  }
+
+  function setStatusForView() {
+    status.style.color = '';
+    status.dataset.layer = '';
+    status.textContent = currentView === 'trust'
+      ? 'Trust boundary · cross-cutting controls + external exception'
+      : 'All layers · select a capability';
+  }
+
+  function updateView(view) {
+    if (view !== 'system' && view !== 'trust') return;
+    currentView = view;
+    shell.classList.toggle('view-trust', view === 'trust');
+    viewButtons.forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.view === view));
+    });
+    if (!selectedId) setStatusForView();
+  }
+
+  function selectNode(id, options = {}) {
+    if (!InfraAtlas.hasNode(NODES, id)) return false;
+    const node = NODES[id];
+    const relations = InfraAtlas.selectRelated(EDGES, id);
+    const related = new Set(relations.nodes);
+    const activeEdges = new Set(relations.edges);
+    const color = LAYER_COLORS[node.layer];
     selectedId = id;
-    atlas.classList.add('has-focus');
-    stationElements.forEach(element => {
-      const active = element.dataset.station === id;
-      const sameLine = element.dataset.line === station.line;
+    shell.classList.add('has-focus');
+
+    nodeElements.forEach(element => {
+      const nodeId = element.dataset.node;
+      const active = nodeId === id;
+      const isRelated = related.has(nodeId) && !active;
       element.classList.toggle('is-selected', active);
-      element.classList.toggle('is-active-line', sameLine);
+      element.classList.toggle('is-related', isRelated);
       element.setAttribute('aria-pressed', String(active));
       if (active && options.ensureMapVisible !== false) ensureVisible(element);
     });
-    document.querySelectorAll('.metro-line').forEach(path => path.classList.toggle('is-active', path.classList.contains(`line-${station.line}`)));
-    document.querySelectorAll('.metro-external').forEach(path => path.classList.toggle('is-active', station.line === 'external'));
-    const total = ORDER.filter(stationId => STATIONS[stationId].line === station.line).length;
-    status.textContent = `${LINE_NAMES[station.line]} · ${station.title} · ${station.position}/${total}`;
-    status.style.color = `var(--${LINE_COLORS[station.line]})`;
-    const sourceToken = document.querySelector(`[data-station="${id}"] .station-token`).cloneNode(true);
-    detailIcon.replaceChildren(sourceToken);
-    detailKicker.textContent = `${LINE_NAMES[station.line]} / ${station.subtitle}`;
-    detailTitle.textContent = station.title;
-    detailDescription.textContent = station.description;
-    detailTools.replaceChildren(...station.tools.map(makeChip));
-    const previousId = InfraMap.adjacentId(ORDER, id, -1);
-    const nextId = InfraMap.adjacentId(ORDER, id, 1);
+
+    edgeElements.forEach(element => {
+      const active = activeEdges.has(element.dataset.edge);
+      element.classList.toggle('is-active', active);
+      if (active) element.style.setProperty('--edge-active', color);
+    });
+    edgeLabels.forEach(label => label.classList.toggle('is-active', activeEdges.has(label.dataset.edge)));
+
+    status.textContent = `${LAYER_NAMES[node.layer]} · ${node.title} · ${node.position}/${InfraAtlas.countByLayer(NODES, ORDER, node.layer)}`;
+    status.dataset.layer = node.layer;
+    status.style.color = color;
+
+    const sourceIcon = document.querySelector(`[data-node="${id}"] .node-icon`);
+    if (sourceIcon) detailIcon.replaceChildren(sourceIcon.cloneNode(true));
+    detailKicker.textContent = `${LAYER_NAMES[node.layer]} / ${node.subtitle}`;
+    detailKicker.style.color = color;
+    detailTitle.textContent = node.title;
+    detailDescription.textContent = node.description;
+    detailBoundary.textContent = node.boundary;
+    detailFailure.textContent = node.failure;
+    detailTools.replaceChildren(...node.tools.map(makeChip));
+
+    const previousId = InfraAtlas.adjacentId(ORDER, id, -1);
+    const nextId = InfraAtlas.adjacentId(ORDER, id, 1);
     previousButton.disabled = false;
     nextButton.disabled = false;
-    previousButton.textContent = `← ${STATIONS[previousId].title}`;
-    nextButton.textContent = `${STATIONS[nextId].title} →`;
+    previousButton.textContent = `← ${NODES[previousId].title}`;
+    nextButton.textContent = `${NODES[nextId].title} →`;
     resetButton.disabled = false;
-    history.replaceState(null, '', `#map-${id}`);
-    if (options.scrollDetail) document.getElementById('station-detail').scrollIntoView({ behavior: SCROLL_BEHAVIOR, block: 'nearest' });
+
+    if (options.updateHash !== false) history.replaceState(null, '', InfraAtlas.nodeHash(id));
+    if (options.scrollDetail) document.getElementById('atlas-detail').scrollIntoView({ behavior: SCROLL_BEHAVIOR, block: 'nearest' });
+    return true;
   }
 
-  function resetMap() {
+  function resetAtlas() {
     selectedId = null;
     viewport.scrollLeft = 0;
-    atlas.classList.remove('has-focus');
-    stationElements.forEach(element => {
-      element.classList.remove('is-selected', 'is-active-line');
+    shell.classList.remove('has-focus');
+    nodeElements.forEach(element => {
+      element.classList.remove('is-selected', 'is-related');
       element.setAttribute('aria-pressed', 'false');
     });
-    document.querySelectorAll('.metro-line, .metro-external').forEach(path => path.classList.remove('is-active'));
-    status.textContent = 'All lines / select a station';
-    status.style.color = 'var(--teal)';
-    detailIcon.replaceChildren(DEFAULT_DETAIL.icon.cloneNode(true));
-    detailKicker.textContent = DEFAULT_DETAIL.kicker;
-    detailTitle.textContent = DEFAULT_DETAIL.title;
-    detailDescription.textContent = DEFAULT_DETAIL.description;
-    fillDefaultMeta();
+    edgeElements.forEach(element => {
+      element.classList.remove('is-active');
+      element.style.removeProperty('--edge-active');
+    });
+    edgeLabels.forEach(label => label.classList.remove('is-active'));
+    detailIcon.replaceChildren(DEFAULT.icon.cloneNode(true));
+    detailKicker.textContent = DEFAULT.kicker;
+    detailKicker.style.color = '';
+    detailTitle.textContent = DEFAULT.title;
+    detailDescription.textContent = DEFAULT.description;
+    detailBoundary.textContent = DEFAULT.boundary;
+    detailFailure.textContent = DEFAULT.failure;
+    detailTools.replaceChildren(...DEFAULT.tools.map(node => node.cloneNode(true)));
     previousButton.disabled = true;
     nextButton.disabled = true;
     previousButton.textContent = '← Previous';
     nextButton.textContent = 'Next station →';
     resetButton.disabled = true;
-    history.replaceState(null, '', '#system');
+    updateView('system');
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
   }
 
-  stationElements.forEach(element => element.addEventListener('click', () => selectStation(element.dataset.station, { scrollDetail: true })));
-  previousButton.addEventListener('click', () => selectStation(InfraMap.adjacentId(ORDER, selectedId, -1), { ensureMapVisible: true }));
-  nextButton.addEventListener('click', () => selectStation(InfraMap.adjacentId(ORDER, selectedId, 1), { ensureMapVisible: true }));
-  resetButton.addEventListener('click', resetMap);
-  window.addEventListener('hashchange', () => {
-    const id = location.hash.startsWith('#map-') ? location.hash.slice(5) : null;
-    if (id && InfraMap.hasStation(STATIONS, id)) selectStation(id, { ensureMapVisible: true });
+  nodeElements.forEach(element => {
+    element.addEventListener('click', () => selectNode(element.dataset.node));
   });
-  const initialStation = location.hash.startsWith('#map-') ? location.hash.slice(5) : null;
-  fillDefaultMeta();
-  if (initialStation && InfraMap.hasStation(STATIONS, initialStation)) selectStation(initialStation, { ensureMapVisible: true });
+
+  viewButtons.forEach(button => {
+    button.addEventListener('click', () => updateView(button.dataset.view));
+  });
+
+  resetButton.addEventListener('click', resetAtlas);
+
+  previousButton.addEventListener('click', () => {
+    if (!selectedId) return;
+    selectNode(InfraAtlas.adjacentId(ORDER, selectedId, -1));
+  });
+
+  nextButton.addEventListener('click', () => {
+    if (!selectedId) return;
+    selectNode(InfraAtlas.adjacentId(ORDER, selectedId, 1));
+  });
+
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && selectedId) resetAtlas();
+  });
+
+  function applyHash() {
+    const id = InfraAtlas.nodeIdFromHash(location.hash, NODES, LEGACY_ALIASES);
+    if (id) selectNode(id, { updateHash: false });
+  }
+
+  window.addEventListener('hashchange', applyHash);
+  applyHash();
+
+  // Reveal-on-scroll for editorial sections. Everything stays visible without JS or motion.
+  const revealItems = [...document.querySelectorAll('[data-reveal]')];
+  if (!('IntersectionObserver' in window) || reduceMotion) {
+    revealItems.forEach(item => item.classList.add('is-visible'));
+  } else {
+    const observer = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('is-visible');
+          observer.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.08, rootMargin: '0px 0px -6% 0px' });
+    revealItems.forEach(item => observer.observe(item));
+  }
 }
