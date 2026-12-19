@@ -82,4 +82,4 @@ No installation or third-party packages are required. Chrome is located through 
 - Social preview: https://xxjackart.github.io/infra-map-public/social-preview.png returns 200, 1200x630 PNG, sha matches local release file
 - `docs/map.js` returns 200 and sha matches local release file; icons and robots.txt return 200; `/model/infra.c4` returns 404
 - QA evidence: https://github.com/xxjackart/infra-map-public/blob/main/QA.md returns 200
-- Smoke verified 2026-12-19 22:54 CET (2026-12-19T21:54Z); full post-deploy log in the release journal.
+- Smoke verified 2026-12-19 22:53 CET (2026-12-19T21:53Z); full post-deploy log in the release journal.
